@@ -30,6 +30,20 @@ fn write_epub(path: &Path) {
 }
 
 fn write_epub_with(path: &Path, nav_points: &str, first: &str, second: &str) {
+    write_epub_files(path, nav_points, first, second, &[]);
+}
+
+/// The same with a picture in it, under the name `pic.png`.
+fn write_picture_book(path: &Path) {
+    let page = "<html><body><p><img src=\"pic.png\" alt=\"a picture\"/></p></body></html>";
+    let mut picture = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(20, 10)
+        .write_to(&mut picture, image::ImageFormat::Png)
+        .unwrap();
+    write_epub_files(path, NAV_POINTS, page, page, picture.get_ref());
+}
+
+fn write_epub_files(path: &Path, nav_points: &str, first: &str, second: &str, picture: &[u8]) {
     let ncx = format!(
         r#"<?xml version="1.0"?>
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><navMap>{nav_points}</navMap></ncx>"#
@@ -57,6 +71,7 @@ fn write_epub_with(path: &Path, nav_points: &str, first: &str, second: &str) {
     <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
     <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
     <item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p" href="pic.png" media-type="image/png"/>
   </manifest>
   <spine toc="ncx"><itemref idref="c1"/><itemref idref="c2"/></spine>
 </package>"#,
@@ -71,6 +86,10 @@ fn write_epub_with(path: &Path, nav_points: &str, first: &str, second: &str) {
     for (name, text) in files {
         zip.start_file(name, options).unwrap();
         zip.write_all(text.as_bytes()).unwrap();
+    }
+    if !picture.is_empty() {
+        zip.start_file("pic.png", options).unwrap();
+        zip.write_all(picture).unwrap();
     }
     std::fs::write(path, zip.finish().unwrap().into_inner()).unwrap();
 }
@@ -982,4 +1001,86 @@ fn an_old_saved_place_lands_nearby() {
     let (chapter, fraction) = app.place().unwrap();
     assert_eq!(chapter, 1);
     assert!((fraction - 0.5).abs() < 0.001);
+}
+
+/// A book whose file cannot be read for a while gets its pictures back without
+/// the reader having to do anything.
+#[test]
+fn pictures_come_back_when_the_file_can_be_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_picture_book(&path);
+    let whole = std::fs::read(&path).unwrap();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let put_back = || {
+        std::fs::write(&path, &whole).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+    };
+    let (ctx, mut app) = app_in(dir.path(), Typeface::Sans);
+    app.try_open_book(path.clone(), &ctx).unwrap();
+    let mut draw = |time| {
+        let input = RawInput {
+            time: Some(time),
+            ..Default::default()
+        };
+        let output = frame(&ctx, &mut app, WINDOW, input);
+        let mut text = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut text);
+        }
+        let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        (text.join("\n").contains("[image: a picture]"), delay)
+    };
+
+    std::fs::write(&path, b"").unwrap();
+    for time in [1.0, 1.1, 1.2, 1.3] {
+        assert!(draw(time).0);
+    }
+    // Looked at again now and then, not in every frame.
+    let (_, delay) = draw(1.4);
+    assert!((1.0..=2.0).contains(&delay.as_secs_f64()), "{delay:?}");
+
+    put_back();
+    assert!(draw(1.5).0);
+    assert!(!draw(3.1).0);
+
+    // The picture is in memory now.
+    std::fs::write(&path, b"").unwrap();
+    assert!(!draw(9.0).0);
+}
+
+/// An enormous paragraph is laid out in pieces, which begin and end between
+/// words and have no space of their own at the join.
+#[test]
+fn an_enormous_paragraph_is_joined_between_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    let plain = "plain words ".repeat(1_700);
+    let letter = "Dear John, all is well. ".repeat(2_300);
+    let page = format!("<html><body><p>{plain}he wrote: <i>{letter}</i></p></body></html>");
+    write_epub_with(&path, NAV_POINTS, &page, &page);
+    let (ctx, mut app) = app_in(dir.path(), Typeface::Sans);
+    app.try_open_book(path, &ctx).unwrap();
+
+    let mut pieces = std::collections::BTreeSet::new();
+    for step in 0..=20 {
+        assert!(app.scroll_to_fraction(step as f32 / 20.0));
+        for _ in 0..3 {
+            let output = frame(&ctx, &mut app, WINDOW, RawInput::default());
+            let mut text = Vec::new();
+            for clipped in &output.shapes {
+                collect_text(&clipped.shape, &mut text);
+            }
+            pieces.extend(text.into_iter().filter(|text| text.len() > 1_000));
+        }
+    }
+    assert!(pieces.len() > 3, "{}", pieces.len());
+    let known = "plain words he wrote: Dear John, all is well.";
+    for piece in &pieces {
+        assert!(!piece.starts_with(' ') && !piece.contains("  "));
+        for word in piece.split(' ').filter(|word| !word.is_empty()) {
+            assert!(known.split(' ').any(|k| k == word), "{word:?}");
+        }
+    }
 }

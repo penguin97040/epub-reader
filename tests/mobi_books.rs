@@ -778,3 +778,53 @@ fn missing_huffman_tables_are_reported() {
         }
     }
 }
+
+/// Tables in which every code is three bytes and counts down from 0xFFFFFF.
+fn long_tables(phrases: &[Phrase], bits: u32) -> Vec<Vec<u8>> {
+    let huff = huff_record(|_| (24, true, 0xFF_FFFF), |_| (0, 0));
+    [vec![huff], cdic_records(phrases, bits)].concat()
+}
+
+/// The code in `long_tables` for a phrase.
+fn long_code(number: usize) -> [u8; 3] {
+    let [_, code @ ..] = (0xFF_FFFF - number as u32).to_be_bytes();
+    code
+}
+
+/// As many phrases as asked for, the last of which is the text of a book.
+fn many_phrases(count: usize) -> Vec<Phrase> {
+    let mut phrases = vec![(b"-".to_vec(), true); count];
+    phrases[count - 1] = (b"<p>last".to_vec(), true);
+    phrases
+}
+
+/// No phrase may go missing without a word, however many there are and however
+/// many records they are in.
+#[test]
+fn every_huffman_phrase_is_read_or_the_book_is_refused() {
+    const MOST: usize = 1024 * 1024;
+    for (count, bits) in [(3_000, 1), (300_000, 12), (MOST, 13)] {
+        let mut tables = long_tables(&many_phrases(count), bits);
+        let text = [long_code(count - 1), long_code(0)].concat();
+        let book = huffman_book(tables.clone(), vec![text.clone()]).open();
+        assert_eq!(book.chapters[0].html, "<p>last-", "{count}");
+
+        // The number of phrases in the header does not matter.
+        for wrong in [1, u32::MAX] {
+            for record in &mut tables[1..] {
+                record[8..12].copy_from_slice(&wrong.to_be_bytes());
+            }
+            let book = huffman_book(tables.clone(), vec![text.clone()]).open();
+            assert_eq!(book.chapters[0].html, "<p>last-", "{count} as {wrong}");
+        }
+    }
+
+    let tables = long_tables(&many_phrases(MOST + 1), 13);
+    let text = vec![[long_code(MOST), long_code(0)].concat()];
+    match open_bytes(&huffman_book(tables, text).build()) {
+        Err(BookError::Unsupported(reason)) => {
+            assert_eq!(reason, "its Huffman tables are too large");
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+}

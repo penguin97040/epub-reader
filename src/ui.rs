@@ -17,7 +17,7 @@ use egui::{
     ViewportCommand, scroll_area::ScrollBarVisibility,
 };
 
-use crate::book::{Book, COVER_KEY, TocNode};
+use crate::book::{Book, COVER_KEY, PictureError, TocNode};
 use crate::render::{
     Align as HtmlAlign, Block, Inline, Seams, SpanStyle, parse_blocks, split_large,
 };
@@ -54,6 +54,8 @@ const IMAGE_START_BYTES: usize = 64 << 10;
 const FRAME_READ_BYTES: u64 = 256 << 20;
 /// Once a frame has decoded this much, other images wait for the next frame.
 const FRAME_DECODE_BYTES: u64 = 128 << 20;
+/// Seconds before a picture that the disk failed to read is tried again.
+const RETRY_SECONDS: f64 = 2.0;
 /// Most memory for the textures of a chapter's images.
 const MAX_TEXTURE_BYTES: u64 = 256 << 20;
 /// Lists, quotes, tables and contents entries nested deeper are not drawn.
@@ -89,6 +91,7 @@ pub struct ReaderApp {
     pending_path: Option<PathBuf>,
     /// Images of the chapter on screen, and the sidebar cover.
     textures: HashMap<String, BookImage>,
+    failed_reads: FailedReads,
     blocks: HashMap<usize, Chapter>,
     /// How many blocks off screen to measure in a frame, instead of going by
     /// the time taken. For tests, which must not depend on the machine's speed.
@@ -149,6 +152,53 @@ enum BookTexture {
         /// Number of the frame that last drew it.
         last_drawn: u64,
     },
+}
+
+/// Reads of the open book's pictures that failed for a reason that may pass,
+/// by egui's clock. Each can hold up the frame for as long as the system takes
+/// to give up on the disk.
+#[derive(Default)]
+struct FailedReads {
+    /// When each picture failed.
+    pictures: HashMap<String, f64>,
+    /// When the file itself could not be reached.
+    file: Option<f64>,
+    /// Number of the last frame in which a read failed.
+    frame: Option<u64>,
+}
+
+impl FailedReads {
+    /// Whether a picture may be read now. If not, asks for a frame when it may.
+    fn allow(&self, ctx: &Context, key: &str) -> bool {
+        let now = ctx.input(|i| i.time);
+        let failures = self.pictures.get(key).copied().into_iter().chain(self.file);
+        let wait = failures.fold(0.0, |wait: f64, failed| {
+            wait.max(failed + RETRY_SECONDS - now)
+        });
+        if wait > 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f64(wait));
+            return false;
+        }
+        // One failure in a frame is enough, and then it is another one's turn.
+        if self.frame == Some(ctx.cumulative_frame_nr()) {
+            ctx.request_repaint();
+            return false;
+        }
+        true
+    }
+
+    fn note(&mut self, ctx: &Context, key: &str, error: PictureError) {
+        let now = ctx.input(|i| i.time);
+        match error {
+            PictureError::Refused => return,
+            PictureError::Unreadable => {
+                self.pictures.insert(key.to_owned(), now);
+            }
+            PictureError::FileGone => self.file = Some(now),
+        }
+        self.frame = Some(ctx.cumulative_frame_nr());
+        ctx.request_repaint_after(Duration::from_secs_f64(RETRY_SECONDS));
+    }
 }
 
 /// Running totals for one drawing of a chapter.
@@ -279,6 +329,7 @@ impl ReaderApp {
             error: None,
             pending_path,
             textures: HashMap::new(),
+            failed_reads: FailedReads::default(),
             blocks: HashMap::new(),
             measure_limit: None,
             icon: None,
@@ -315,6 +366,7 @@ impl ReaderApp {
                 self.state.note_recent(&key, &book.title);
                 self.state.save();
                 self.textures.clear();
+                self.failed_reads = FailedReads::default();
                 self.blocks.clear();
                 self.error = None;
                 let chapter = saved
@@ -424,9 +476,18 @@ impl ReaderApp {
         self.image_size(ctx, &stored, tally)
     }
 
-    /// `None` if the frame has read enough already.
+    /// Whether an image's size, or that it cannot be shown, has been found out.
+    fn is_image_known(&self, key: &str) -> bool {
+        match self.textures.get(key) {
+            Some(BookImage::Alias(stored)) => self.textures.contains_key(stored),
+            image => image.is_some(),
+        }
+    }
+
+    /// `None` if the frame has read enough already, or the file cannot be read
+    /// at the moment.
     fn read_image_size(
-        &self,
+        &mut self,
         ctx: &Context,
         key: &str,
         tally: &mut DrawTally,
@@ -444,8 +505,10 @@ impl ReaderApp {
         }
         let mut size = None;
         for max in [IMAGE_START_BYTES, usize::MAX] {
-            let Some(bytes) = self.image_bytes(key, max, tally) else {
-                break;
+            let bytes = match self.image_bytes(ctx, key, max, tally) {
+                Ok(bytes) => bytes,
+                Err(PictureError::Refused) => break,
+                Err(_) => return None,
             };
             size = image_dimensions(&bytes);
             // A shorter one was read whole.
@@ -496,9 +559,11 @@ impl ReaderApp {
         if key != COVER_KEY && !self.make_room(texture_bytes(size), frame) {
             return None;
         }
-        let picture = self
-            .image_bytes(key, usize::MAX, tally)
-            .and_then(|bytes| decode_image(&bytes, size, &mut tally.decoded));
+        let picture = match self.image_bytes(ctx, key, usize::MAX, tally) {
+            Ok(bytes) => decode_image(&bytes, size, &mut tally.decoded),
+            Err(PictureError::Refused) => None,
+            Err(_) => return None,
+        };
         let handle = picture.map(|picture| {
             // An embedded image's key can be megabytes long.
             let name = format!("book-{}", shorten(key, 80));
@@ -557,17 +622,37 @@ impl ReaderApp {
                 if reader.book.assets.contains_key(key))
     }
 
-    /// The file behind an image key, or at least its first `max` bytes.
-    fn image_bytes(&self, key: &str, max: usize, tally: &mut DrawTally) -> Option<Arc<[u8]>> {
+    /// The file behind an image key, or at least its first `max` bytes. Any error
+    /// but `Refused` may pass, and is not looked into again for a while.
+    fn image_bytes(
+        &mut self,
+        ctx: &Context,
+        key: &str,
+        max: usize,
+        tally: &mut DrawTally,
+    ) -> Result<Arc<[u8]>, PictureError> {
         if let Some(rest) = key.strip_prefix("data:") {
             use base64::{Engine, engine::general_purpose::STANDARD};
-            let (_, b64) = rest.split_once(',')?;
-            return STANDARD.decode(b64.trim()).ok().map(Arc::from);
+            let bytes = rest
+                .split_once(',')
+                .and_then(|(_, b64)| STANDARD.decode(b64.trim()).ok());
+            return bytes.map(Arc::from).ok_or(PictureError::Refused);
         }
         let Screen::Reader(reader) = &self.screen else {
-            return None;
+            return Err(PictureError::Refused);
         };
-        reader.book.assets.read(key, max, &mut tally.read)
+        let assets = &reader.book.assets;
+        if let Some(bytes) = assets.cached(key) {
+            return Ok(bytes);
+        }
+        if !self.failed_reads.allow(ctx, key) {
+            return Err(PictureError::Unreadable);
+        }
+        let result = assets.read(key, max, &mut tally.read);
+        if let Err(error) = result {
+            self.failed_reads.note(ctx, key, error);
+        }
+        result
     }
 
     /// Key of an asset with the same file name in some other folder.
@@ -4446,13 +4531,13 @@ impl DrawView<'_> {
         let label = shorten(if alt.is_empty() { src } else { alt }, 120);
         let label = format!("[image: {label}]");
         let ctx = self.ui.ctx().clone();
-        if self.tally.is_ahead && !self.app.textures.contains_key(key.as_ref()) {
+        if self.tally.is_ahead && !self.app.is_image_known(&key) {
             self.tally.waiting = true;
             return;
         }
         let Some(size) = self.app.image_size(&ctx, &key, self.tally) else {
             // It is remembered if the image cannot be shown at all.
-            self.tally.waiting |= !self.app.textures.contains_key(key.as_ref());
+            self.tally.waiting |= !self.app.is_image_known(&key);
             self.ui.label(
                 RichText::new(label)
                     .font(theme::reading_font(
@@ -4684,6 +4769,7 @@ mod painter_tests {
                     },
                 },
             )]),
+            failed_reads: FailedReads::default(),
             blocks: HashMap::new(),
             measure_limit: None,
             icon: None,
@@ -5357,6 +5443,98 @@ mod painter_tests {
         assert!(matches!(app.textures["huge.png"], BookImage::Refused));
         assert!(!is_loaded(&app, "cut.png"));
         assert_eq!(first.bounds, second.bounds);
+    }
+
+    /// Draw the blocks at this time on egui's clock.
+    fn frame_at(ctx: &Context, app: &mut ReaderApp, blocks: &[Block], time: f64) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            draw_blocks(ui, app, "", 0, blocks, &mut DrawTally::default());
+        });
+        output.textures_delta.clear();
+    }
+
+    /// The pictures of the open book.
+    fn assets(app: &ReaderApp) -> &crate::book::Assets {
+        match &app.screen {
+            Screen::Reader(reader) => &reader.book.assets,
+            _ => panic!("no book is open"),
+        }
+    }
+
+    #[test]
+    fn a_picture_that_could_not_be_read_is_tried_again() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let names = ["a.png", "b.png", "c.png"];
+        open_test_book(&mut app, names.map(|name| (name, png(4, 4))).to_vec());
+        let blocks = names.map(picture_block);
+        let loaded = |app: &ReaderApp| names.map(|name| is_loaded(app, name));
+
+        // The first one fails to be read, which holds up the others only for
+        // the rest of the frame.
+        assets(&app).set("a.png", Err(PictureError::Unreadable));
+        frame_at(&ctx, &mut app, &blocks, 1.0);
+        assert_eq!((assets(&app).reads(), loaded(&app)), (1, [false; 3]));
+        for time in [1.1, 1.2, 2.9] {
+            frame_at(&ctx, &mut app, &blocks, time);
+            assert_eq!(loaded(&app), [false, true, true]);
+            assert_eq!(assets(&app).reads(), 3);
+        }
+        assets(&app).set("a.png", Ok(png(4, 4)));
+        frame_at(&ctx, &mut app, &blocks, 3.1);
+        assert_eq!((assets(&app).reads(), loaded(&app)), (4, [true; 3]));
+    }
+
+    /// The size may have been found before the picture could not be read.
+    #[test]
+    fn a_picture_with_a_known_size_is_tried_again() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let mut long = png(30, 20);
+        long.resize(IMAGE_START_BYTES * 2, 0);
+        open_test_book(&mut app, vec![("a.png", long.clone())]);
+        let mut tally = DrawTally::default();
+        assert!(app.image_size(&ctx, "a.png", &mut tally).is_some());
+        let blocks = [picture_block("a.png")];
+        assets(&app).set("a.png", Err(PictureError::FileGone));
+        frame_at(&ctx, &mut app, &blocks, 1.0);
+        assert!(!is_loaded(&app, "a.png"));
+        assets(&app).set("a.png", Ok(long));
+        frame_at(&ctx, &mut app, &blocks, 4.0);
+        assert!(is_loaded(&app, "a.png"));
+    }
+
+    #[test]
+    fn few_reads_are_tried_while_all_of_them_fail() {
+        let names: Vec<String> = (0..200).map(|i| format!("{i}.png")).collect();
+        let blocks: Vec<Block> = names.iter().map(|name| picture_block(name)).collect();
+        for (error, most) in [
+            // With the file gone, one try in two seconds does for all.
+            (PictureError::FileGone, 5),
+            (PictureError::Unreadable, 100),
+            // Never looked at again.
+            (PictureError::Refused, 200),
+        ] {
+            let ctx = context();
+            let mut app = app(&ctx);
+            let pictures = names.iter().map(|name| (name.as_str(), png(2, 2)));
+            open_test_book(&mut app, pictures.collect());
+            for name in &names {
+                assets(&app).set(name, Err(error));
+            }
+            for i in 0..100 {
+                let before = assets(&app).reads();
+                frame_at(&ctx, &mut app, &blocks, 1.0 + f64::from(i) * 0.1);
+                let tried = assets(&app).reads() - before;
+                assert!(tried <= 1 || error == PictureError::Refused && i == 0);
+            }
+            assert_eq!(assets(&app).reads(), most, "{error:?}");
+        }
     }
 
     /// A PNG with these chunks put in before its pixels. The checksums are not

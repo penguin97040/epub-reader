@@ -8,10 +8,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use epub::doc::{EpubDoc, NavPoint};
 use html5ever::parse_document;
@@ -20,6 +21,7 @@ use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use mobi::headers::{Compression, ExthRecord, TextEncoding};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use zip::ZipArchive;
+use zip::result::ZipError;
 
 use crate::render::MAX_ID_LEN;
 
@@ -137,9 +139,10 @@ pub const COVER_KEY: &str = "cover:__";
 /// The pictures of an open book, read from its file when they are needed.
 ///
 /// The file stays open, so that a read need not parse the archive's directory
-/// again, and so that a file put in its place does not mix with this one. The
-/// contents can still change, or go away with their disk: then a read gives
-/// `None` or bytes that do not decode.
+/// again, and so that a file put in its place does not mix with this one. If a
+/// read fails, the file is opened again, as a file on a network share or a
+/// removable disk that went away for a while never works again otherwise. That
+/// is only done if it still has the size and time it had at first.
 pub struct Assets {
     names: HashMap<String, Picture>,
     /// Behind a lock, as reading moves the place in the file.
@@ -148,9 +151,23 @@ pub struct Assets {
     max_bytes: usize,
 }
 
+/// Why a picture could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureError {
+    /// It is missing, damaged or too large, and always will be.
+    Refused,
+    /// It could not be read this time. Others in the file may be readable.
+    Unreadable,
+    /// The book's file cannot be reached, so no picture can be read for now.
+    FileGone,
+}
+
 struct PictureStore {
     source: Source,
     cache: PictureCache,
+    /// How often the source was read, for tests.
+    #[cfg(test)]
+    reads: usize,
 }
 
 /// Where a picture is in the book's file.
@@ -162,35 +179,129 @@ struct Picture {
     size: u64,
 }
 
+/// A book's file, and what it takes to open the same one again.
+#[derive(Clone)]
+struct BookFile {
+    file: Arc<File>,
+    path: PathBuf,
+    /// The size and time it had when the book was opened. `None` if they could
+    /// not be found out.
+    stamp: Option<Stamp>,
+}
+
+type Stamp = (u64, Option<SystemTime>);
+
+impl BookFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        Ok(BookFile {
+            stamp: Self::stamp(&file),
+            file: Arc::new(file),
+            path: path.to_path_buf(),
+        })
+    }
+
+    fn stamp(file: &File) -> Option<Stamp> {
+        let metadata = file.metadata().ok()?;
+        Some((metadata.len(), metadata.modified().ok()))
+    }
+
+    /// Whether the open file can be reached and is as it was.
+    fn is_unchanged(&self) -> bool {
+        self.stamp.is_some() && Self::stamp(&self.file) == self.stamp
+    }
+
+    /// Open the file again. `None` if it is not there or is not the same one.
+    fn reopen(&self) -> Option<Self> {
+        let file = BookFile::open(&self.path).ok()?;
+        (file.stamp.is_some() && file.stamp == self.stamp).then_some(file)
+    }
+}
+
 enum Source {
-    Epub(ZipArchive<BufReader<File>>),
-    Mobi(File),
-    /// Pictures for tests, by position.
+    Epub(ZipArchive<BufReader<Arc<File>>>, BookFile),
+    Mobi(BookFile),
+    /// Pictures for tests, by position, or the error to give instead of them.
     #[cfg(test)]
-    Memory(Vec<Vec<u8>>),
+    Memory(Vec<Result<Vec<u8>, PictureError>>),
 }
 
 impl Source {
-    /// Read up to `limit` bytes of a picture. `None` if it is damaged.
-    fn read(&mut self, picture: Picture, limit: u64, bytes: &mut Vec<u8>) -> Option<()> {
-        match self {
-            Source::Epub(zip) => {
-                let position = usize::try_from(picture.position).ok()?;
-                let entry = zip.by_index(position).ok()?;
-                entry.take(limit).read_to_end(bytes).ok()?;
-            }
-            Source::Mobi(file) => {
-                file.seek(SeekFrom::Start(picture.position)).ok()?;
-                let limit = limit.min(picture.size);
-                file.take(limit).read_to_end(bytes).ok()?;
-            }
+    /// Read up to `limit` bytes of a picture, from a file opened again if this
+    /// one fails.
+    fn read(
+        &mut self,
+        picture: Picture,
+        limit: u64,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), PictureError> {
+        let file = match self {
+            Source::Epub(_, file) | Source::Mobi(file) => file.clone(),
             #[cfg(test)]
             Source::Memory(pictures) => {
-                let stored = pictures[picture.position as usize].as_slice();
-                stored.take(limit).read_to_end(bytes).ok()?;
+                let stored = pictures[picture.position as usize].as_ref();
+                bytes.extend(stored.map_err(|e| *e)?.iter().take(limit as usize));
+                return Ok(());
             }
+        };
+        let Err(error) = self.read_once(picture, limit, bytes) else {
+            return Ok(());
+        };
+        // Not the disk's fault, so it would be the same another time.
+        if error.raw_os_error().is_none() && file.is_unchanged() {
+            return Err(PictureError::Refused);
         }
-        Some(())
+        let Some(file) = file.reopen() else {
+            // The open file may still have the others.
+            return Err(match error.raw_os_error() {
+                Some(_) => PictureError::FileGone,
+                None => PictureError::Unreadable,
+            });
+        };
+        match self {
+            Source::Epub(zip, old) => {
+                let reader = BufReader::new(Arc::clone(&file.file));
+                // The same file, so its entries have the same numbers.
+                *zip = ZipArchive::new(reader).map_err(|_| PictureError::FileGone)?;
+                *old = file;
+            }
+            Source::Mobi(old) => *old = file,
+            #[cfg(test)]
+            Source::Memory(_) => {}
+        }
+        bytes.clear();
+        self.read_once(picture, limit, bytes)
+            .map_err(|error| match error.raw_os_error() {
+                Some(_) => PictureError::Unreadable,
+                None => PictureError::Refused,
+            })
+    }
+
+    fn read_once(&mut self, picture: Picture, limit: u64, bytes: &mut Vec<u8>) -> io::Result<()> {
+        match self {
+            Source::Epub(zip, _) => {
+                let position = usize::try_from(picture.position).map_err(io::Error::other)?;
+                let entry = zip.by_index(position).map_err(|error| match error {
+                    // As it is, with the code from the system.
+                    ZipError::Io(error) => error,
+                    error => error.into(),
+                })?;
+                entry.take(limit).read_to_end(bytes)?;
+            }
+            Source::Mobi(BookFile { file, .. }) => {
+                let mut file = file.as_ref();
+                file.seek(SeekFrom::Start(picture.position))?;
+                let limit = limit.min(picture.size);
+                file.take(limit).read_to_end(bytes)?;
+                // The records were all there when the book was opened.
+                if (bytes.len() as u64) < limit {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            #[cfg(test)]
+            Source::Memory(_) => {}
+        }
+        Ok(())
     }
 }
 
@@ -232,6 +343,8 @@ impl Assets {
             store: Mutex::new(PictureStore {
                 source,
                 cache: PictureCache::default(),
+                #[cfg(test)]
+                reads: 0,
             }),
             max_bytes: limits.picture_bytes,
         }
@@ -253,22 +366,36 @@ impl Assets {
         self.names.contains_key(key)
     }
 
-    /// Read a whole picture. `None` if it is missing, damaged or too large.
+    /// Read a whole picture. `None` if that fails, for whatever reason.
     pub fn get(&self, key: &str) -> Option<Arc<[u8]>> {
-        self.read(key, usize::MAX, &mut 0)
+        self.read(key, usize::MAX, &mut 0).ok()
+    }
+
+    /// A picture that is in memory already.
+    pub fn cached(&self, key: &str) -> Option<Arc<[u8]>> {
+        let position = self.names.get(key)?.position;
+        self.store().cache.get(position)
+    }
+
+    fn store(&self) -> MutexGuard<'_, PictureStore> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Read a picture, or only its first `max` bytes if it is longer, adding
     /// the bytes that had to be unpacked to `spent`. May give more than `max`
     /// if the picture is in memory already.
-    pub fn read(&self, key: &str, max: usize, spent: &mut u64) -> Option<Arc<[u8]>> {
-        let picture = *self.names.get(key)?;
+    pub fn read(&self, key: &str, max: usize, spent: &mut u64) -> Result<Arc<[u8]>, PictureError> {
+        let picture = *self.names.get(key).ok_or(PictureError::Refused)?;
         if picture.size > self.max_bytes as u64 {
-            return None;
+            return Err(PictureError::Refused);
         }
-        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut store = self.store();
         if let Some(cached) = store.cache.get(picture.position) {
-            return Some(cached);
+            return Ok(cached);
+        }
+        #[cfg(test)]
+        {
+            store.reads += 1;
         }
         let limit = max.min(self.max_bytes);
         let mut bytes = Vec::new();
@@ -278,17 +405,36 @@ impl Assets {
         result?;
         if bytes.len() > limit {
             bytes.truncate(limit);
-            return (max <= self.max_bytes).then(|| bytes.into());
+            return if max <= self.max_bytes {
+                Ok(bytes.into())
+            } else {
+                Err(PictureError::Refused)
+            };
         }
         let bytes: Arc<[u8]> = bytes.into();
         store.cache.insert(picture.position, &bytes);
-        Some(bytes)
+        Ok(bytes)
     }
 }
 
 impl fmt::Debug for Assets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_set().entries(self.names.keys()).finish()
+    }
+}
+
+#[cfg(test)]
+impl Assets {
+    /// Make reads of a picture held in memory fail, or give these bytes.
+    pub fn set(&self, key: &str, picture: Result<Vec<u8>, PictureError>) {
+        if let Source::Memory(pictures) = &mut self.store().source {
+            pictures[self.names[key].position as usize] = picture;
+        }
+    }
+
+    /// How many times a picture has been looked for outside the memory.
+    pub fn reads(&self) -> usize {
+        self.store().reads
     }
 }
 
@@ -304,7 +450,7 @@ impl FromIterator<(String, Vec<u8>)> for Assets {
                 size: bytes.len() as u64,
             };
             names.insert(key, picture);
-            stored.push(bytes);
+            stored.push(Ok(bytes));
         }
         Assets::new(names, Source::Memory(stored), &LIMITS)
     }
@@ -390,8 +536,8 @@ fn sniff(path: &Path) -> Result<Format, BookError> {
 }
 
 fn open_epub(path: &Path, limits: &Limits) -> Result<Book, BookError> {
-    let file = File::open(path).map_err(|e| BookError::Io(e.to_string()))?;
-    let mut archive = Archive::new(BufReader::new(file), limits)?;
+    let file = BookFile::open(path).map_err(|e| BookError::Io(e.to_string()))?;
+    let mut archive = Archive::new(BufReader::new(Arc::clone(&file.file)), limits)?;
     let doc = read_package(&mut archive, limits)?;
 
     let title = doc
@@ -462,7 +608,7 @@ fn open_epub(path: &Path, limits: &Limits) -> Result<Book, BookError> {
         toc = nav_toc(&mut archive, &doc, &index)?;
     }
     let names = picture_names(&archive, &doc);
-    let assets = Assets::new(names, Source::Epub(archive.zip), limits);
+    let assets = Assets::new(names, Source::Epub(archive.zip, file), limits);
 
     Ok(Book {
         title: shorten(title),
@@ -1126,8 +1272,9 @@ fn text_content(node: &Handle) -> String {
 
 fn open_mobi(path: &Path, limits: &Limits) -> Result<Book, BookError> {
     let mut bytes = Vec::new();
-    let file = File::open(path).map_err(|e| BookError::Io(e.to_string()))?;
-    (&file)
+    let file = BookFile::open(path).map_err(|e| BookError::Io(e.to_string()))?;
+    file.file
+        .as_ref()
         .take(limits.total_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| BookError::Io(e.to_string()))?;
@@ -1243,23 +1390,31 @@ fn mobi_cover_offset(mobi: &mobi::Mobi) -> Option<usize> {
 
 /// Most text one compressed record may expand to. The nominal size is 4096 bytes.
 const MOBI_RECORD_CAP: usize = 64 * 1024;
-/// Most records of Huffman phrases read from one book.
-const MAX_HUFFMAN_RECORDS: usize = 1_024;
-/// Most Huffman phrases kept for one book.
-const MAX_HUFFMAN_PHRASES: usize = 256 * 1024;
+/// Most Huffman phrases kept for one book, at 8 bytes each. A book with more is
+/// refused.
+const MAX_HUFFMAN_PHRASES: usize = 1024 * 1024;
+/// Most bytes in all those phrases together. Damaged records can use the same
+/// bytes for many of them.
+const MAX_PHRASE_BYTES: usize = 64 * 1024 * 1024;
+/// Most phrases in one record. The 16-bit places of the phrases come before
+/// them, so no more than this can point past the list of places.
+const MAX_RECORD_PHRASES: usize = 32 * 1024;
 /// Most Huffman phrases open at once, each inside the one before.
 const MAX_HUFFMAN_DEPTH: usize = 32;
 /// Most Huffman codes read for one text record, those inside phrases included.
 /// Phrases can be empty, so the limit on text does not limit the work.
 const MAX_RECORD_CODES: usize = 4 * MOBI_RECORD_CAP;
-/// Most Huffman codes read for one book.
-const MAX_BOOK_CODES: usize = 32 * 1024 * 1024;
+/// Huffman codes that may be read for one book whatever they produce.
+const FREE_CODES: usize = 16 * 1024 * 1024;
+/// Bytes of text that pay for one code more. Real books yield 2 to 4 bytes a
+/// code, those inside phrases included, so they never use up the free ones.
+const BYTES_PER_CODE: usize = 2;
 
 /// How the text records are stored.
-enum TextCodec<'a> {
+enum TextCodec {
     Plain,
     PalmDoc,
-    Huffman(Huffman<'a>),
+    Huffman(Huffman),
 }
 
 /// Read the text records. A character can be split across two records, so the
@@ -1277,16 +1432,22 @@ fn mobi_text(mobi: &mobi::Mobi, limits: &Limits) -> Result<String, BookError> {
                 .map(|record| record.content)
                 .skip(header.first_huff_record as usize)
                 .take(header.huff_record_count as usize);
-            TextCodec::Huffman(Huffman::new(tables).ok_or_else(|| {
+            let huffman = Huffman::new(tables).ok_or_else(|| {
                 BookError::Parse("the tables for its Huffman compression are damaged".to_owned())
-            })?)
+            })?;
+            if huffman.is_too_large() {
+                return Err(BookError::Unsupported(
+                    "its Huffman tables are too large".to_owned(),
+                ));
+            }
+            TextCodec::Huffman(huffman)
         }
     };
     let records = raw
         .range(mobi.readable_records_range())
         .iter()
         .map(|record| record.content);
-    let bytes = join_text_records(records, &codec, limits.text_bytes)
+    let bytes = join_text_records(records, &codec, limits.text_bytes, FREE_CODES)
         .ok_or_else(|| BookError::Unsupported("this book holds too much text".to_owned()))?;
     let bytes = anchor_mobi_links(bytes, limits.chapters);
     Ok(match mobi.text_encoding() {
@@ -1298,14 +1459,15 @@ fn mobi_text(mobi: &mobi::Mobi, limits: &Limits) -> Result<String, BookError> {
 }
 
 /// Returns `None` if the text would grow past `cap` bytes, or takes too much
-/// work to decompress.
+/// work to decompress: `free_codes` more than its length allows.
 fn join_text_records<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     codec: &TextCodec,
     cap: usize,
+    free_codes: usize,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    let mut codes_left = MAX_BOOK_CODES;
+    let mut codes_left = free_codes;
     for record in records {
         let text = match codec {
             TextCodec::Plain => Cow::Borrowed(record),
@@ -1368,15 +1530,17 @@ fn decompress_palmdoc(data: &[u8]) -> Vec<u8> {
 
 /// A phrase that a Huffman code stands for.
 #[derive(Clone, Copy)]
-struct Phrase<'a> {
-    data: &'a [u8],
-    /// Whether `data` is text, rather than more codes.
+struct Phrase {
+    /// Where it is in `Huffman::data`.
+    start: u32,
+    length: u16,
+    /// Whether it is text, rather than more codes.
     literal: bool,
 }
 
 /// The tables for a book's Huffman compression. A `HUFF` record says how long
 /// each code is, and the `CDIC` records after it hold the phrases.
-struct Huffman<'a> {
+struct Huffman {
     /// For each value of a code's first byte: the code length in the low five
     /// bits, a flag at bit 7, and the code that the first phrase of that length
     /// would have in the top 24. Without the flag the length is only a minimum,
@@ -1385,13 +1549,21 @@ struct Huffman<'a> {
     /// For each length from 1 to 32, the lowest code of that length and the
     /// code that the first phrase would have, both aligned to 32 bits.
     lengths: Vec<(u64, u64)>,
+    /// For each length to start from, the least of the lowest codes from there
+    /// up to each length. They only go down, so that a length is found without
+    /// trying all of them.
+    floors: Vec<[u64; 32]>,
     /// `None` keeps the place of a phrase that cannot be read.
-    phrases: Vec<Option<Phrase<'a>>>,
+    phrases: Vec<Option<Phrase>>,
+    /// The bytes of all the phrases. Reading them from all over the file would
+    /// take several times as long.
+    data: Vec<u8>,
 }
 
-impl<'a> Huffman<'a> {
+impl Huffman {
     /// Returns `None` if the first record is unusable or there are no phrases.
-    fn new(mut records: impl Iterator<Item = &'a [u8]>) -> Option<Self> {
+    /// Stops once they are too large.
+    fn new<'a>(mut records: impl Iterator<Item = &'a [u8]>) -> Option<Self> {
         let huff = records
             .next()
             .filter(|record| record.starts_with(b"HUFF\0\0\0\x18"))?;
@@ -1400,7 +1572,7 @@ impl<'a> Huffman<'a> {
         let prefixes = (0..256)
             .map(|i| be_u32(huff, prefixes_at.checked_add(i * 4)?))
             .collect::<Option<_>>()?;
-        let lengths = (1..=32)
+        let lengths: Vec<(u64, u64)> = (1..=32)
             .map(|length| {
                 let at = lengths_at.checked_add((length as usize - 1) * 8)?;
                 let lowest = u64::from(be_u32(huff, at)?) << (32 - length);
@@ -1411,35 +1583,88 @@ impl<'a> Huffman<'a> {
             })
             .collect::<Option<_>>()?;
 
-        let mut phrases = Vec::new();
-        for record in records.take(MAX_HUFFMAN_RECORDS) {
+        let mut huffman = Huffman {
+            prefixes,
+            floors: floors(&lengths),
+            lengths,
+            phrases: Vec::new(),
+            data: Vec::new(),
+        };
+        for record in records {
             // Phrases are numbered across records, so none can follow a gap of
             // unknown size.
-            if read_phrases(record, &mut phrases).is_none() {
+            if huffman.read_phrases(record).is_none() || huffman.is_too_large() {
                 break;
             }
         }
-        if phrases.is_empty() {
+        (!huffman.phrases.is_empty()).then_some(huffman)
+    }
+
+    fn is_too_large(&self) -> bool {
+        self.phrases.len() > MAX_HUFFMAN_PHRASES || self.data.len() > MAX_PHRASE_BYTES
+    }
+
+    /// Add the phrases in a `CDIC` record. Returns `None` if its header is
+    /// damaged.
+    fn read_phrases(&mut self, record: &[u8]) -> Option<()> {
+        const HEADER: usize = 16;
+        if !record.starts_with(b"CDIC\0\0\0\x10") {
             return None;
         }
-        Some(Huffman {
-            prefixes,
-            lengths,
-            phrases,
+        // Every record but the last holds two to the power of this. The number
+        // for the whole book comes before it, but is not needed and may be
+        // wrong.
+        let per_record = 1usize.checked_shl(be_u32(record, 12)?)?;
+        let body = record.get(HEADER..)?;
+        let next = self.phrases.len() + per_record.min(MAX_RECORD_PHRASES);
+        // The phrases begin where the list of their places ends. What follows
+        // the list in the last record must not be taken for more of it.
+        let mut list_end = body.len();
+        let mut at = 0;
+        while self.phrases.len() < next && at < list_end && !self.is_too_large() {
+            let place = usize::from(be_u16(body, at)?);
+            at += 2;
+            if place >= at {
+                list_end = list_end.min(place);
+            }
+            let phrase = self.read_phrase(body, place);
+            self.phrases.push(phrase);
+        }
+        if !self.is_too_large() {
+            self.phrases.resize(next, None);
+        }
+        Some(())
+    }
+
+    fn read_phrase(&mut self, body: &[u8], at: usize) -> Option<Phrase> {
+        let size = be_u16(body, at)?;
+        let length = size & 0x7FFF;
+        let bytes = body.get(at + 2..at + 2 + usize::from(length))?;
+        let start = u32::try_from(self.data.len()).ok()?;
+        self.data.extend_from_slice(bytes);
+        Some(Phrase {
+            start,
+            length,
+            literal: size & 0x8000 != 0,
         })
     }
 
     /// Decompress one record, up to `MOBI_RECORD_CAP` bytes. Damage ends the
-    /// record early. Returns `None` if the book has no codes left to spend.
+    /// record early. The text earns more codes. Returns `None` if the book has
+    /// none left to spend.
     fn decompress(&self, data: &[u8], codes_left: &mut usize) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         let limit = MAX_RECORD_CODES.min(*codes_left);
         let mut record_codes_left = limit;
         // Text decoded before any damage is kept.
         let _ = self.expand(data, &mut record_codes_left, &mut out);
-        *codes_left -= limit - record_codes_left;
         out.truncate(MOBI_RECORD_CAP);
-        (*codes_left > 0).then_some(out)
+        *codes_left -= limit - record_codes_left;
+        if *codes_left == 0 {
+            return None;
+        }
+        *codes_left += out.len() / BYTES_PER_CODE;
+        Some(out)
     }
 
     /// Returns `None` at a code that makes no sense or goes past a limit.
@@ -1468,10 +1693,12 @@ impl<'a> Huffman<'a> {
             // Codes count down as phrase numbers count up.
             let number = first.checked_sub(u64::from(code))? >> (32 - length);
             let phrase = (*self.phrases.get(usize::try_from(number).ok()?)?)?;
+            let start = phrase.start as usize;
+            let data = self.data.get(start..start + usize::from(phrase.length))?;
             if phrase.literal {
-                out.extend_from_slice(phrase.data);
+                out.extend_from_slice(data);
             } else if open.len() <= MAX_HUFFMAN_DEPTH {
-                open.push((phrase.data, 0));
+                open.push((data, 0));
             } else {
                 return None;
             }
@@ -1490,36 +1717,25 @@ impl<'a> Huffman<'a> {
         if prefix & 0x80 != 0 {
             return Some((length, align_code(prefix >> 8, length)));
         }
-        (length..)
-            .zip(self.lengths.get(length as usize - 1..)?)
-            .find(|(_, (lowest, _))| u64::from(code) >= *lowest)
-            .map(|(length, (_, first))| (length, *first))
+        let floors = self.floors.get(length as usize - 1)?;
+        let index = floors.partition_point(|floor| u64::from(code) < *floor);
+        let (_, first) = self.lengths.get(index)?;
+        Some((index as u32 + 1, *first))
     }
 }
 
-/// Add the phrases in a `CDIC` record. Returns `None` if its header is damaged.
-fn read_phrases<'a>(record: &'a [u8], phrases: &mut Vec<Option<Phrase<'a>>>) -> Option<()> {
-    const HEADER: usize = 16;
-    if !record.starts_with(b"CDIC\0\0\0\x10") {
-        return None;
-    }
-    // The first count is for the whole book; every record but the last holds
-    // two to the power of the second.
-    let total = (be_u32(record, 8)? as usize).min(MAX_HUFFMAN_PHRASES);
-    let per_record = 1usize.checked_shl(be_u32(record, 12)?)?;
-    let count = per_record.min(total.saturating_sub(phrases.len()));
-
-    let body = record.get(HEADER..)?;
-    phrases.extend((0..count).map(|i| {
-        let at = usize::from(be_u16(body, i * 2)?);
-        let size = be_u16(body, at)?;
-        let start = at + 2;
-        Some(Phrase {
-            data: body.get(start..start + usize::from(size & 0x7FFF))?,
-            literal: size & 0x8000 != 0,
-        })
-    }));
-    Some(())
+/// `Huffman::floors` for these lengths.
+fn floors(lengths: &[(u64, u64)]) -> Vec<[u64; 32]> {
+    let from = |start| {
+        let mut floors = [u64::MAX; 32];
+        let mut floor = u64::MAX;
+        for (slot, (lowest, _)) in floors.iter_mut().zip(lengths).skip(start) {
+            floor = floor.min(*lowest);
+            *slot = floor;
+        }
+        floors
+    };
+    (0..lengths.len()).map(from).collect()
 }
 
 /// Move a code of `length` bits, from 1 to 32, to the top of 32 bits and set
@@ -2188,7 +2404,7 @@ mod tests {
 
         let join = |codec, cap| {
             let records = [b"abc".as_slice(), b"-\x80\x08"];
-            join_text_records(records.into_iter(), &codec, cap)
+            join_text_records(records.into_iter(), &codec, cap, FREE_CODES)
         };
         let (plain, palmdoc) = (|| TextCodec::Plain, || TextCodec::PalmDoc);
         assert_eq!(join(palmdoc(), 7).as_deref(), Some(b"abc----".as_slice()));
@@ -2202,34 +2418,96 @@ mod tests {
 
     /// Tables in which every code is one byte, and stands for the phrase with
     /// that number.
-    fn byte_codes<'a>(phrases: &[(&'a [u8], bool)]) -> Huffman<'a> {
+    fn byte_codes(phrases: &[(&[u8], bool)]) -> Huffman {
         let mut all = vec![None; 256];
+        let mut bytes = Vec::new();
         for (i, &(data, literal)) in phrases.iter().enumerate() {
-            all[255 - i] = Some(Phrase { data, literal });
+            all[255 - i] = Some(Phrase {
+                start: bytes.len() as u32,
+                length: data.len() as u16,
+                literal,
+            });
+            bytes.extend_from_slice(data);
         }
         Huffman {
             prefixes: vec![0xFF << 8 | 0x80 | 8; 256],
             lengths: vec![(0, 0); 32],
+            floors: Vec::new(),
             phrases: all,
+            data: bytes,
         }
+    }
+
+    #[test]
+    fn huffman_tables_are_limited() {
+        assert_eq!(size_of::<Option<Phrase>>(), 8);
+        let huff = [
+            b"HUFF".as_slice(),
+            &24u32.to_be_bytes(),
+            &24u32.to_be_bytes(),
+            &24u32.to_be_bytes(),
+            &[0; 8 + 1024],
+        ]
+        .concat();
+        // Every phrase is the same 30,000 bytes, one after the other.
+        let mut cdic = b"CDIC\0\0\0\x10\0\0\0\0\0\0\0\x0A".to_vec();
+        cdic.extend(2_048u16.to_be_bytes().repeat(1_024));
+        cdic.extend((0x8000u16 | 30_000).to_be_bytes());
+        cdic.extend([b'a'; 30_000]);
+        let read = |cdic: &[u8], count| {
+            let records = std::iter::repeat_n(cdic, count);
+            Huffman::new(std::iter::once(huff.as_slice()).chain(records)).unwrap()
+        };
+        let tables = read(&cdic, 1);
+        assert_eq!(tables.phrases.len(), 1_024);
+        assert!(!tables.is_too_large());
+        // The last record may have room for more phrases than it holds. The
+        // text of the ones it does hold is not taken for more.
+        cdic[15] = 14;
+        let tables = read(&cdic, 1);
+        assert_eq!(tables.phrases.len(), 1 << 14);
+        assert_eq!(tables.data.len(), 1_024 * 30_000);
+        cdic[15] = 10;
+        let tables = read(&cdic, 50);
+        assert!(tables.is_too_large());
+        assert!(tables.data.len() <= MAX_PHRASE_BYTES + 30_000);
     }
 
     #[test]
     fn huffman_text_is_capped() {
         let tables = byte_codes(&[(b"ab", true), (&[0; 300], false), (&[1; 300], false)]);
-        let mut codes_left = MAX_BOOK_CODES;
+        let mut codes_left = FREE_CODES;
         let text = tables.decompress(&[2; 300], &mut codes_left).unwrap();
         assert_eq!(text, b"ab".repeat(MOBI_RECORD_CAP / 2));
-        // One code for each phrase, and a few for the phrases around them.
-        assert!(MAX_BOOK_CODES - codes_left < MOBI_RECORD_CAP);
+        // The text pays for one code a phrase, but not for the few around them.
+        assert!((1..300).contains(&(FREE_CODES - codes_left)));
 
         let codec = TextCodec::Huffman(tables);
-        let join = |cap| join_text_records([[2].as_slice(); 3].into_iter(), &codec, cap);
+        let join =
+            |cap| join_text_records([[2].as_slice(); 3].into_iter(), &codec, cap, FREE_CODES);
         assert_eq!(
             join(3 * MOBI_RECORD_CAP).unwrap().len(),
             3 * MOBI_RECORD_CAP
         );
         assert_eq!(join(3 * MOBI_RECORD_CAP - 1), None);
+    }
+
+    #[test]
+    fn huffman_lengths_are_found_as_if_tried_in_turn() {
+        // The lowest codes need not make sense.
+        let lowest = |i: u64| (i * 0x9E37_79B9 + 7) % (0xFFFF_FFFF - i * 0x700_0000);
+        let mut tables = byte_codes(&[]);
+        tables.prefixes = (0..256).map(|i| i % 32).collect();
+        tables.lengths = (0..32).map(|i| (lowest(i), i)).collect();
+        tables.floors = floors(&tables.lengths);
+        for code in (0..=u32::MAX).step_by(9_999_991) {
+            let shortest = code >> 24 & 0x1F;
+            let expected = (shortest..=32)
+                .filter(|_| shortest > 0)
+                .find(|length| u64::from(code) >= lowest(u64::from(length - 1)));
+            let found = tables.find_length(code).map(|(length, _)| length);
+            assert_eq!(found, expected, "{code}");
+        }
     }
 
     /// Phrases that add no text take work without reaching the limit on text.
@@ -2246,6 +2524,25 @@ mod tests {
         assert_eq!(codes_left, 0);
     }
 
+    /// The allowance grows with the text, so that it never stops an honest book.
+    #[test]
+    fn long_huffman_books_have_enough_codes() {
+        let phrases = [(b"ab".as_slice(), true), (b"", true), (&[0; 9], false)];
+        let codec = TextCodec::Huffman(byte_codes(&phrases));
+        let join = |record: &[u8], count| {
+            let records = std::iter::repeat_n(record, count);
+            join_text_records(records, &codec, usize::MAX, 1_000)
+        };
+        // As many bytes a code as in the most awkward of real books.
+        assert_eq!(join(&[0; 900], 5_000).unwrap().len(), 2 * 900 * 5_000);
+        // A little that is wasted comes out of the free codes.
+        assert_eq!(join(&[2; 9], 100).unwrap().len(), 2 * 9 * 9 * 100);
+        assert!(join(&[2; 9], 110).is_none());
+        // No text earns nothing.
+        assert!(join(&[1; 900], 1).is_some());
+        assert!(join(&[1; 900], 2).is_none());
+    }
+
     #[test]
     fn huffman_phrases_nest_up_to_the_limit() {
         let codes: Vec<u8> = (0..=u8::MAX).collect();
@@ -2253,7 +2550,7 @@ mod tests {
         phrases.extend(codes.chunks(1).take(100).map(|code| (code, false)));
         let tables = byte_codes(&phrases);
         let depth = MAX_HUFFMAN_DEPTH as u8;
-        let decompress = |data: &[u8]| tables.decompress(data, &mut { MAX_BOOK_CODES }).unwrap();
+        let decompress = |data: &[u8]| tables.decompress(data, &mut { FREE_CODES }).unwrap();
         assert_eq!(decompress(&[0, depth, 0]), b"xxx");
         assert_eq!(decompress(&[0, depth + 1, 0]), b"x");
     }
@@ -2420,6 +2717,87 @@ mod tests {
     }
 
     #[test]
+    fn a_book_file_that_fails_is_opened_again() {
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for name in ["a", "b", "damaged"] {
+            zip.start_file(name, stored).unwrap();
+            zip.write_all(name.repeat(50).as_bytes()).unwrap();
+        }
+        let mut whole = zip.finish().unwrap().into_inner();
+        let damaged = whole.windows(14).position(|w| w == b"damageddamaged");
+        // The first one is the name.
+        whole[damaged.unwrap() + 7] = b'x';
+
+        for is_epub in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("book");
+            std::fs::write(&path, &whole).unwrap();
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let file = BookFile::open(&path).unwrap();
+            let (source, positions) = if is_epub {
+                let reader = BufReader::new(Arc::clone(&file.file));
+                let zip = ZipArchive::new(reader).unwrap();
+                (Source::Epub(zip, file), [0, 1, 2])
+            } else {
+                (Source::Mobi(file), [0, 1, whole.len() as u64])
+            };
+            let names = ["a", "b", "damaged"].into_iter().zip(positions);
+            let names = names.map(|(name, position)| {
+                let size = 50;
+                (name.to_owned(), Picture { position, size })
+            });
+            let assets = Assets::new(names.collect(), source, &LIMITS);
+            let read = |key| {
+                assets
+                    .read(key, usize::MAX, &mut 0)
+                    .map(|bytes| bytes.len())
+            };
+
+            // Damage is told apart, whether or not the file had to be opened.
+            assert_eq!(read("damaged"), Err(PictureError::Refused));
+
+            // A handle that can only be written to stands in for a dead one.
+            let break_handle = || {
+                let dead = Arc::new(File::options().write(true).open(&path).unwrap());
+                match &mut assets.store().source {
+                    Source::Epub(zip, file) => {
+                        // SAFETY: the metadata is from the same file.
+                        *zip = unsafe {
+                            ZipArchive::unsafe_new_with_metadata(
+                                BufReader::new(Arc::clone(&dead)),
+                                zip.metadata(),
+                            )
+                        };
+                        file.file = dead;
+                    }
+                    Source::Mobi(file) => file.file = dead,
+                    Source::Memory(_) => unreachable!(),
+                }
+            };
+            break_handle();
+            assert_eq!(read("a"), Ok(50));
+
+            // Another file in its place is left alone, even if it could be read.
+            let put_back = |time| {
+                let file = File::options().write(true).open(&path).unwrap();
+                file.set_modified(time).unwrap();
+            };
+            break_handle();
+            put_back(modified + std::time::Duration::from_secs(60));
+            assert_eq!(read("b"), Err(PictureError::FileGone));
+            assert_eq!(read("a"), Ok(50), "still in memory");
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(read("b"), Err(PictureError::FileGone));
+
+            std::fs::write(&path, &whole).unwrap();
+            put_back(modified);
+            assert_eq!(read("b"), Ok(50));
+        }
+    }
+
+    #[test]
     fn a_wrong_declared_size_does_not_lift_the_limit() {
         let limits = Limits {
             picture_bytes: 50,
@@ -2430,9 +2808,12 @@ mod tests {
             size: 1,
         };
         let names = HashMap::from([("a".to_owned(), picture)]);
-        let assets = Assets::new(names, Source::Memory(vec![vec![7; 100]]), &limits);
+        let assets = Assets::new(names, Source::Memory(vec![Ok(vec![7; 100])]), &limits);
         let mut spent = 0;
-        assert_eq!(assets.read("a", usize::MAX, &mut spent), None);
+        assert_eq!(
+            assets.read("a", usize::MAX, &mut spent),
+            Err(PictureError::Refused)
+        );
         assert_eq!(spent, 51);
     }
 
