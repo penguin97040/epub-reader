@@ -65,6 +65,7 @@ struct LayoutPrefs {
     font_size: f32,
     line_height: f32,
     column_width: f32,
+    typeface: crate::state::Typeface,
 }
 
 impl LayoutPrefs {
@@ -73,6 +74,7 @@ impl LayoutPrefs {
             font_size: state.font_size,
             line_height: state.line_height,
             column_width: state.column_width,
+            typeface: state.typeface,
         }
     }
 }
@@ -1794,6 +1796,207 @@ fn body_text(ui: &mut Ui, text: &str) {
 
 // -- chapter drawing ------------------------------------------------------
 
+/// Narrowest width text or an image is laid out at, however deeply nested.
+const MIN_TEXT_WIDTH: f32 = 40.0;
+/// Narrowest marker column in a list.
+const MARKER_WIDTH: f32 = 28.0;
+/// Space between table columns, and between table rows.
+const TABLE_GAP: Vec2 = Vec2::new(16.0, 8.0);
+/// Text beyond this many characters does not widen a table column further.
+const MAX_COLUMN_WEIGHT: usize = 60;
+
+/// Character range of a link in a laid-out text, and its target.
+type LinkRange = (Range<usize>, String);
+
+/// Part of an inline run: text to lay out, or an image drawn as a block.
+#[derive(Debug)]
+enum Segment<'a> {
+    Text(&'a [Inline]),
+    Image { src: &'a str, alt: &'a str },
+}
+
+/// Split an inline run at its images. Blank text is dropped, and so is a line
+/// break right beside an image, because the image already ends the line.
+fn split_at_images(inlines: &[Inline]) -> Vec<Segment<'_>> {
+    let mut segments = Vec::new();
+    let mut after_image = false;
+    for piece in inlines.split_inclusive(|inline| matches!(inline, Inline::Image { .. })) {
+        let (mut text, image) = match piece.split_last() {
+            Some((Inline::Image { src, alt }, text)) => (text, Some(Segment::Image { src, alt })),
+            _ => (piece, None),
+        };
+        if after_image && let [Inline::Break, rest @ ..] = text {
+            text = rest;
+        }
+        if image.is_some()
+            && let [rest @ .., Inline::Break] = text
+        {
+            text = rest;
+        }
+        let has_text = text
+            .iter()
+            .any(|inline| matches!(inline, Inline::Text { text, .. } if !text.trim().is_empty()));
+        if has_text {
+            segments.push(Segment::Text(text));
+        }
+        after_image = image.is_some();
+        segments.extend(image);
+    }
+    segments
+}
+
+/// Keep a font size from the book within what egui can lay out.
+fn safe_font_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(4.0, 200.0)
+    } else {
+        theme::BODY_SIZE
+    }
+}
+
+/// egui drops leading space from every row that is not plainly left-aligned.
+/// An invisible character in front of the space makes it count as text.
+fn keep_first_indent(job: &mut egui::text::LayoutJob, links: &mut [LinkRange]) {
+    const WORD_JOINER: char = '\u{2060}';
+    let Some(first) = job.sections.first() else {
+        return;
+    };
+    if first.leading_space == 0.0 {
+        return;
+    }
+    let format = egui::text::TextFormat {
+        underline: Stroke::NONE,
+        strikethrough: Stroke::NONE,
+        ..first.format.clone()
+    };
+    let len = WORD_JOINER.len_utf8();
+    job.text.insert(0, WORD_JOINER);
+    for section in &mut job.sections {
+        section.byte_range.start.0 += len;
+        section.byte_range.end.0 += len;
+    }
+    job.sections.insert(
+        0,
+        egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: egui::text::ByteIndex(0)..egui::text::ByteIndex(len),
+            format,
+        },
+    );
+    for (range, _) in links {
+        range.start += 1;
+        range.end += 1;
+    }
+}
+
+/// The link under `pos`, which is relative to the galley's origin. The whole
+/// height of a line counts, so small footnote markers are easy to hit.
+fn link_at<'a>(galley: &egui::Galley, links: &'a [LinkRange], pos: Pos2) -> Option<&'a str> {
+    let mut row_start = 0;
+    for row in &galley.rows {
+        if (row.min_y()..row.max_y()).contains(&pos.y) {
+            let x = pos.x - row.pos.x;
+            let mut glyphs = row.glyphs.iter().enumerate().peekable();
+            while let Some((i, glyph)) = glyphs.next() {
+                // Justified text has gaps between glyphs; each gap belongs to
+                // the glyph before it.
+                let right = glyphs
+                    .peek()
+                    .map_or(glyph.max_x(), |(_, next)| next.pos.x.max(glyph.max_x()));
+                if (glyph.pos.x..right).contains(&x) {
+                    let index = row_start + i;
+                    return links
+                        .iter()
+                        .find(|(range, _)| range.contains(&index))
+                        .map(|(_, href)| href.as_str());
+                }
+            }
+            return None;
+        }
+        row_start += row.char_count_including_newline().0;
+    }
+    None
+}
+
+fn link_action(href: &str) -> LinkAction {
+    if href.starts_with("http://") || href.starts_with("https://") || href.starts_with("mailto:") {
+        LinkAction::External(href.to_owned())
+    } else {
+        LinkAction::Internal(href.to_owned())
+    }
+}
+
+/// Width of a list's marker column, given the widths of its markers.
+fn marker_column_width(markers: impl IntoIterator<Item = f32>) -> f32 {
+    markers
+        .into_iter()
+        .filter(|width| width.is_finite())
+        .fold(MARKER_WIDTH, f32::max)
+}
+
+/// Length of the longest cell in each column, up to `MAX_COLUMN_WEIGHT`.
+fn column_weights(rows: &[Vec<Vec<Block>>]) -> Vec<usize> {
+    let mut weights = Vec::new();
+    for row in rows {
+        if weights.len() < row.len() {
+            weights.resize(row.len(), 0);
+        }
+        for (weight, cell) in weights.iter_mut().zip(row) {
+            *weight = cell_length(cell).max(*weight);
+        }
+    }
+    weights
+}
+
+/// Text length of a table cell, up to `MAX_COLUMN_WEIGHT`. Images and nested
+/// blocks count as long text.
+fn cell_length(cell: &[Block]) -> usize {
+    let mut longest = 0;
+    for block in cell {
+        let (Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. }) = block else {
+            return MAX_COLUMN_WEIGHT;
+        };
+        let mut length = 0;
+        for inline in inlines {
+            length += match inline {
+                Inline::Text { text, .. } => text.chars().take(MAX_COLUMN_WEIGHT).count(),
+                Inline::Break => 1,
+                Inline::Image { .. } => MAX_COLUMN_WEIGHT,
+            };
+            if length >= MAX_COLUMN_WEIGHT {
+                return MAX_COLUMN_WEIGHT;
+            }
+        }
+        longest = longest.max(length);
+    }
+    longest
+}
+
+/// Share `available` between columns by weight, each at least `min` wide. The
+/// result is wider than `available` when there are too many columns to fit.
+fn column_widths(weights: &[usize], available: f32, min: f32) -> Vec<f32> {
+    let count = weights.len() as f32;
+    let gaps = TABLE_GAP.x * (count - 1.0).max(0.0);
+    let spare = available - gaps - min * count;
+    let spare = if spare.is_finite() {
+        spare.max(0.0)
+    } else {
+        0.0
+    };
+    // Even an empty column takes a small share.
+    let weight = |weight: usize| weight.clamp(4, MAX_COLUMN_WEIGHT) as f32;
+    let total: f32 = weights.iter().map(|w| weight(*w)).sum();
+    weights
+        .iter()
+        .map(|w| min + spare * weight(*w) / total.max(1.0))
+        .collect()
+}
+
+/// Width of a whole table, including the gaps between columns.
+fn table_width(widths: &[f32]) -> f32 {
+    widths.iter().sum::<f32>() + TABLE_GAP.x * widths.len().saturating_sub(1) as f32
+}
+
 fn draw_blocks(
     ui: &mut Ui,
     app: &mut ReaderApp,
@@ -1806,6 +2009,7 @@ fn draw_blocks(
         app,
         base,
         chapter,
+        tables: &mut 0,
         actions: Vec::new(),
         indent: 0.0,
     };
@@ -1818,6 +2022,8 @@ struct DrawView<'a> {
     app: &'a mut ReaderApp,
     base: &'a str,
     chapter: usize,
+    /// Tables drawn so far in this chapter, to give each its own id.
+    tables: &'a mut usize,
     actions: Vec<LinkAction>,
     indent: f32,
 }
@@ -1866,34 +2072,44 @@ impl DrawView<'_> {
                 items,
             } => {
                 self.ui.add_space(6.0);
+                let font_size = self.app.state.font_size;
+                let line_height = self.app.state.line_height;
+                let typeface = self.app.state.typeface;
+                let markers: Vec<_> = (0..if *ordered { items.len() } else { 0 })
+                    .map(|i| {
+                        let marker = egui::text::LayoutJob::single_section(
+                            format!("{}.", start.saturating_add(i as u64)),
+                            egui::text::TextFormat {
+                                font_id: theme::reading_font(typeface, font_size),
+                                color: theme::MUTED,
+                                line_height: Some(font_size * line_height),
+                                ..Default::default()
+                            },
+                        );
+                        self.ui.ctx().fonts_mut(|f| f.layout_job(marker))
+                    })
+                    .collect();
+                let marker_width = marker_column_width(markers.iter().map(|m| m.size().x));
                 for (i, item) in items.iter().enumerate() {
-                    let marker = if *ordered {
-                        format!("{}.", start + i as u64)
-                    } else {
-                        "•".to_owned()
-                    };
                     let indent = self.indent;
-                    let font_size = self.app.state.font_size;
                     let app = &mut *self.app;
                     let base = self.base;
                     let chapter = self.chapter;
+                    let tables = &mut *self.tables;
                     let mut item_actions = Vec::new();
                     let ui = &mut *self.ui;
                     ui.horizontal_top(|ui| {
                         ui.add_space(indent);
-                        if *ordered {
-                            ui.add_sized(
-                                [28.0, 20.0],
-                                egui::Label::new(
-                                    RichText::new(marker)
-                                        .font(theme::body_font(font_size))
-                                        .color(theme::MUTED),
-                                )
-                                .selectable(false),
+                        if let Some(marker) = markers.get(i) {
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(marker_width, marker.size().y),
+                                Sense::hover(),
                             );
+                            let pos = Pos2::new(rect.right() - marker.size().x, rect.top());
+                            ui.painter().galley(pos, marker.clone(), theme::MUTED);
                         } else {
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::new(28.0, 20.0), Sense::hover());
+                            let (rect, _) = ui
+                                .allocate_exact_size(Vec2::new(MARKER_WIDTH, 20.0), Sense::hover());
                             ui.painter().rect_filled(
                                 Rect::from_center_size(
                                     Pos2::new(rect.left() + 5.0, rect.top() + 10.0),
@@ -1909,6 +2125,7 @@ impl DrawView<'_> {
                                 app,
                                 base,
                                 chapter,
+                                tables,
                                 actions: Vec::new(),
                                 indent: 0.0,
                             };
@@ -1927,6 +2144,7 @@ impl DrawView<'_> {
                 let app = &mut *self.app;
                 let base = self.base;
                 let chapter = self.chapter;
+                let tables = &mut *self.tables;
                 let mut inner_actions = Vec::new();
                 let ui = &mut *self.ui;
                 ui.horizontal_top(|ui| {
@@ -1937,6 +2155,7 @@ impl DrawView<'_> {
                             app,
                             base,
                             chapter,
+                            tables,
                             actions: Vec::new(),
                             indent: 0.0,
                         };
@@ -1983,39 +2202,124 @@ impl DrawView<'_> {
             }
             Block::Table(rows) => {
                 self.ui.add_space(8.0);
-                let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-                let chapter = self.chapter;
-                let base = self.base.to_owned();
-                let mut actions = Vec::new();
-                egui::Grid::new(("table", chapter, rows.len()))
-                    .num_columns(cols)
-                    .spacing([16.0, 8.0])
-                    .show(self.ui, |ui| {
-                        for row in rows {
-                            for cell in row {
-                                ui.vertical(|ui| {
-                                    let mut view = DrawView {
-                                        ui,
-                                        app: self.app,
-                                        base: &base,
-                                        chapter,
-                                        actions: Vec::new(),
-                                        indent: 0.0,
-                                    };
-                                    view.blocks(cell);
-                                    actions.append(&mut view.actions);
-                                });
-                            }
-                            ui.end_row();
-                        }
-                    });
-                self.actions.append(&mut actions);
+                self.table(rows);
                 self.ui.add_space(8.0);
             }
         }
     }
 
+    fn table(&mut self, rows: &[Vec<Vec<Block>>]) {
+        let available = self.ui.available_width() - self.indent;
+        let min = (self.app.state.font_size * 4.0).max(80.0);
+        let widths = column_widths(&column_weights(rows), available, min);
+        *self.tables = self.tables.wrapping_add(1);
+        if table_width(&widths) <= available + 1.0 {
+            self.table_rows(rows, &widths);
+            return;
+        }
+
+        let app = &mut *self.app;
+        let base = self.base;
+        let chapter = self.chapter;
+        let id = ("table", chapter, *self.tables);
+        let tables = &mut *self.tables;
+        let mut actions = Vec::new();
+        ScrollArea::horizontal().id_salt(id).show(self.ui, |ui| {
+            let mut view = DrawView {
+                ui,
+                app,
+                base,
+                chapter,
+                tables,
+                actions: Vec::new(),
+                indent: 0.0,
+            };
+            view.table_rows(rows, &widths);
+            // Room for the scroll bar, which floats over the content.
+            view.ui.add_space(12.0);
+            actions = view.actions;
+        });
+        self.actions.append(&mut actions);
+    }
+
+    fn table_rows(&mut self, rows: &[Vec<Vec<Block>>], widths: &[f32]) {
+        let origin = self.ui.available_rect_before_wrap().min + Vec2::new(self.indent, 0.0);
+        let mut top = origin.y;
+        let mut bottom = origin.y;
+        for row in rows {
+            let mut left = origin.x;
+            for (cell, width) in row.iter().zip(widths) {
+                let rect = Rect::from_min_max(
+                    Pos2::new(left, top),
+                    Pos2::new(left + width, self.ui.max_rect().bottom().max(top)),
+                );
+                let mut cell_ui = self.ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                let mut view = DrawView {
+                    ui: &mut cell_ui,
+                    app: self.app,
+                    base: self.base,
+                    chapter: self.chapter,
+                    tables: self.tables,
+                    actions: Vec::new(),
+                    indent: 0.0,
+                };
+                view.blocks(cell);
+                self.actions.append(&mut view.actions);
+                bottom = bottom.max(cell_ui.min_rect().bottom());
+                left += width + TABLE_GAP.x;
+            }
+            top = bottom + TABLE_GAP.y;
+        }
+        self.ui.advance_cursor_after_rect(Rect::from_min_max(
+            origin,
+            Pos2::new(origin.x + table_width(widths), bottom),
+        ));
+    }
+
+    /// Width for text and images in the space that is left.
+    fn text_width(&self) -> f32 {
+        let width = self.ui.available_width() - self.indent;
+        if width.is_finite() {
+            width.max(MIN_TEXT_WIDTH)
+        } else {
+            theme::CONTENT_MAX_WIDTH
+        }
+    }
+
     fn paragraph(
+        &mut self,
+        inlines: &[Inline],
+        align: HtmlAlign,
+        first_indent: f32,
+        scale: f32,
+        heading: bool,
+    ) {
+        let mut first_indent = if first_indent.is_finite() {
+            first_indent
+        } else {
+            0.0
+        };
+        for segment in split_at_images(inlines) {
+            match segment {
+                Segment::Text(inlines) => {
+                    self.text(inlines, align, first_indent, scale, heading);
+                    first_indent = 0.0;
+                }
+                Segment::Image { src, alt } => {
+                    self.ui.add_space(8.0);
+                    self.image(src, alt);
+                    self.ui.add_space(8.0);
+                }
+            }
+        }
+    }
+
+    /// Draw one run of text with its links.
+    fn text(
         &mut self,
         inlines: &[Inline],
         align: HtmlAlign,
@@ -2036,14 +2340,19 @@ impl DrawView<'_> {
         job.justify = align == HtmlAlign::Justify;
         job.break_on_newline = true;
 
-        let mut link_ranges: Vec<(Range<usize>, String)> = Vec::new();
+        let mut link_ranges: Vec<LinkRange> = Vec::new();
+        let mut char_count = 0;
         for inline in inlines {
             match inline {
                 Inline::Text { text, style, href } => {
                     let start = job.text.len();
+                    let text = if start == 0 { text.trim_start() } else { text };
+                    if text.is_empty() {
+                        continue;
+                    }
                     job.text.push_str(text);
                     let end = job.text.len();
-                    let mut size = font_size * style.scale;
+                    let mut size = safe_font_size(font_size * style.scale);
                     if style.superscript || style.subscript {
                         size *= 0.7;
                     }
@@ -2077,15 +2386,16 @@ impl DrawView<'_> {
                         byte_range: egui::text::ByteIndex(start)..egui::text::ByteIndex(end),
                         format,
                     });
+                    let char_start = char_count;
+                    char_count += text.chars().count();
                     if let Some(href) = href {
-                        let char_start = job.text[..start].chars().count();
-                        let char_end = char_start + text.chars().count();
-                        link_ranges.push((char_start..char_end, href.clone()));
+                        link_ranges.push((char_start..char_count, href.clone()));
                     }
                 }
                 Inline::Break => {
                     let start = job.text.len();
                     job.text.push('\n');
+                    char_count += 1;
                     job.sections.push(egui::text::LayoutSection {
                         leading_space: 0.0,
                         byte_range: egui::text::ByteIndex(start)
@@ -2098,9 +2408,11 @@ impl DrawView<'_> {
                         },
                     });
                 }
+                // `paragraph` draws images itself, so none should get here.
                 Inline::Image { src: _, alt } => {
                     let start = job.text.len();
                     job.text.push_str(&format!("[{alt}]"));
+                    char_count += alt.chars().count() + 2;
                     job.sections.push(egui::text::LayoutSection {
                         leading_space: 0.0,
                         byte_range: egui::text::ByteIndex(start)
@@ -2119,33 +2431,46 @@ impl DrawView<'_> {
         if job.text.trim().is_empty() {
             return;
         }
-        let width = (self.ui.available_width() - self.indent).max(80.0);
+        if align != HtmlAlign::Left {
+            keep_first_indent(&mut job, &mut link_ranges);
+        }
+        let width = self.text_width();
         job.wrap.max_width = width;
-        let response = self.ui.add(
-            egui::Label::new(job.clone())
-                .selectable(false)
-                .sense(Sense::click()),
-        );
+
+        // The same galley and origin are used to paint and to find links.
+        let galley = self.ui.ctx().fonts_mut(|f| f.layout_job(job));
+        let sense = if link_ranges.is_empty() {
+            Sense::hover()
+        } else {
+            Sense::CLICK
+        };
+        let (rect, response) = self
+            .ui
+            .allocate_exact_size(Vec2::new(width, galley.size().y), sense);
+        let origin = match align {
+            HtmlAlign::Left | HtmlAlign::Justify => rect.left_top(),
+            HtmlAlign::Center => rect.center_top(),
+            HtmlAlign::Right => rect.right_top(),
+        };
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Label, self.ui.is_enabled(), galley.text())
+        });
+        if self.ui.is_rect_visible(rect) {
+            self.ui
+                .painter()
+                .galley(origin, galley.clone(), theme::TEXT);
+        }
+
+        let link_under = |pos: Pos2| link_at(&galley, &link_ranges, pos - origin.to_vec2());
+        if response.hover_pos().and_then(link_under).is_some() {
+            self.ui
+                .ctx()
+                .set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         if response.clicked()
-            && let Some(pos) = response.interact_pointer_pos()
+            && let Some(href) = response.interact_pointer_pos().and_then(link_under)
         {
-            let galley = self.ui.ctx().fonts_mut(|f| f.layout_job(job.clone()));
-            let cursor = galley.cursor_from_pos(pos - response.rect.min);
-            for (range, href) in &link_ranges {
-                if range.contains(&cursor.index.0) {
-                    self.actions.push(
-                        if href.starts_with("http://")
-                            || href.starts_with("https://")
-                            || href.starts_with("mailto:")
-                        {
-                            LinkAction::External(href.clone())
-                        } else {
-                            LinkAction::Internal(href.clone())
-                        },
-                    );
-                    break;
-                }
-            }
+            self.actions.push(link_action(href));
         }
     }
 
@@ -2159,7 +2484,7 @@ impl DrawView<'_> {
         let texture = self.app.texture_for(&ctx, &key);
         match texture {
             Some(texture) => {
-                let width = (self.ui.available_width() - self.indent).max(80.0);
+                let width = self.text_width();
                 let [sx, sy] = texture.size();
                 let (sx, sy) = (sx as f32, sy as f32);
                 let aspect = sy / sx.max(1.0);
@@ -2168,14 +2493,19 @@ impl DrawView<'_> {
                 self.ui.add(Image::new(&texture).max_size(max));
             }
             None => {
+                // An embedded image's source can be megabytes long.
+                let label: String = if alt.is_empty() { src } else { alt }
+                    .chars()
+                    .take(120)
+                    .collect();
                 self.ui.label(
-                    RichText::new(format!(
-                        "[image: {}]",
-                        if alt.is_empty() { src } else { alt }
-                    ))
-                    .font(theme::body_font(self.app.state.font_size * 0.9))
-                    .color(theme::MUTED)
-                    .italics(),
+                    RichText::new(format!("[image: {label}]"))
+                        .font(theme::reading_font(
+                            self.app.state.typeface,
+                            self.app.state.font_size * 0.9,
+                        ))
+                        .color(theme::MUTED)
+                        .italics(),
                 );
             }
         }
@@ -2294,5 +2624,459 @@ mod tests {
         state.column_width += 20.0;
         reader.follow_preferences(LayoutPrefs::of(&state));
         assert_eq!(reader.restore, Some(0.4));
+    }
+}
+
+#[cfg(test)]
+mod painter_tests {
+    use super::*;
+    use crate::render::SpanStyle;
+
+    const WIDTH: f32 = 400.0;
+
+    fn text(text: &str) -> Inline {
+        Inline::Text {
+            text: text.to_owned(),
+            style: SpanStyle::default(),
+            href: None,
+        }
+    }
+
+    fn link(text: &str, href: &str) -> Inline {
+        Inline::Text {
+            text: text.to_owned(),
+            style: SpanStyle::default(),
+            href: Some(href.to_owned()),
+        }
+    }
+
+    fn picture(src: &str) -> Inline {
+        Inline::Image {
+            src: src.to_owned(),
+            alt: String::new(),
+        }
+    }
+
+    fn para(inlines: Vec<Inline>, align: HtmlAlign) -> Block {
+        Block::Paragraph {
+            inlines,
+            align,
+            first_indent_em: 0.0,
+        }
+    }
+
+    fn context() -> Context {
+        let ctx = Context::default();
+        ctx.set_fonts(theme::font_definitions());
+        ctx
+    }
+
+    /// An app that has read nothing from disk, with one image ready to draw.
+    fn app(ctx: &Context) -> ReaderApp {
+        let image = ColorImage::filled([200, 100], theme::BEAK);
+        let texture = ctx.load_texture("test", image, TextureOptions::LINEAR);
+        ReaderApp {
+            state: State::default(),
+            screen: Screen::Home,
+            error: None,
+            pending_path: None,
+            textures: HashMap::from([("pic.png".to_owned(), Some(texture))]),
+            blocks: HashMap::new(),
+            icon: None,
+            settings_open: false,
+        }
+    }
+
+    struct Drawn {
+        output: egui::FullOutput,
+        actions: Vec<LinkAction>,
+        bounds: Rect,
+    }
+
+    /// Draw the blocks for one frame in a column `WIDTH` wide at the origin.
+    fn frame(
+        ctx: &Context,
+        app: &mut ReaderApp,
+        blocks: &[Block],
+        events: Vec<egui::Event>,
+    ) -> Drawn {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut bounds = Rect::NOTHING;
+        let mut output = ctx.run_ui(input, |ui| {
+            let area = ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let column = Rect::from_min_size(ui.max_rect().min, Vec2::new(WIDTH, 600.0));
+                let builder = egui::UiBuilder::new()
+                    .max_rect(column)
+                    .layout(Layout::top_down(Align::Min));
+                ui.scope_builder(builder, |ui| {
+                    actions.extend(draw_blocks(ui, app, "", 0, blocks));
+                    ui.min_rect()
+                })
+                .inner
+            });
+            bounds = area.inner;
+        });
+        // egui insists that new textures are dealt with.
+        output.textures_delta.clear();
+        Drawn {
+            output,
+            actions,
+            bounds,
+        }
+    }
+
+    /// Every piece of text painted in a frame, with where it was painted.
+    fn painted(drawn: &Drawn) -> Vec<(Pos2, Arc<egui::Galley>)> {
+        drawn
+            .output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) => Some((shape.pos, shape.galley.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Screen rectangle of the glyph for the first `chr` in the painted text.
+    fn glyph_rect(drawn: &Drawn, chr: char) -> Rect {
+        for (pos, galley) in painted(drawn) {
+            for row in &galley.rows {
+                if let Some(glyph) = row.glyphs.iter().find(|g| g.chr == chr) {
+                    let left = pos.x + row.pos.x + glyph.pos.x;
+                    return Rect::from_min_max(
+                        Pos2::new(left, pos.y + row.min_y()),
+                        Pos2::new(left + glyph.advance_width, pos.y + row.max_y()),
+                    );
+                }
+            }
+        }
+        panic!("{chr:?} was not painted");
+    }
+
+    /// Click at `pos` and return the links followed and the cursor shown.
+    fn click(
+        ctx: &Context,
+        app: &mut ReaderApp,
+        blocks: &[Block],
+        pos: Pos2,
+    ) -> (Vec<String>, egui::CursorIcon) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut followed = Vec::new();
+        let mut cursor = egui::CursorIcon::Default;
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![button(true)],
+            vec![button(false)],
+        ] {
+            let drawn = frame(ctx, app, blocks, events);
+            cursor = drawn.output.platform_output.cursor_icon;
+            followed.extend(drawn.actions.into_iter().map(|action| match action {
+                LinkAction::External(href) | LinkAction::Internal(href) => href,
+            }));
+        }
+        (followed, cursor)
+    }
+
+    #[test]
+    fn splits_text_at_images() {
+        let inlines = [
+            text("before"),
+            Inline::Break,
+            picture("a.png"),
+            Inline::Break,
+            text("between"),
+            picture("b.png"),
+            text(" "),
+            picture("c.png"),
+        ];
+        let segments = split_at_images(&inlines);
+        let shape: Vec<String> = segments
+            .iter()
+            .map(|segment| match segment {
+                Segment::Text(inlines) => format!("text {}", inlines.len()),
+                Segment::Image { src, .. } => (*src).to_owned(),
+            })
+            .collect();
+        assert_eq!(shape, ["text 1", "a.png", "text 1", "b.png", "c.png"]);
+        assert!(split_at_images(&[]).is_empty());
+        assert!(split_at_images(&[Inline::Break]).is_empty());
+    }
+
+    #[test]
+    fn column_widths_fill_the_space_or_keep_a_minimum() {
+        let widths = column_widths(&[1, 60, 10], 640.0, 80.0);
+        assert!((table_width(&widths) - 640.0).abs() < 0.1);
+        assert!(widths.iter().all(|w| *w >= 80.0));
+        assert!(widths[1] > widths[2] && widths[2] > widths[0]);
+
+        let wide = column_widths(&[5; 40], 640.0, 80.0);
+        assert!(wide.iter().all(|w| *w == 80.0));
+
+        assert!(column_widths(&[], 640.0, 80.0).is_empty());
+        for available in [0.0, -50.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(column_widths(&[1, 2], available, 80.0), [80.0, 80.0]);
+        }
+    }
+
+    #[test]
+    fn column_weights_cope_with_uneven_rows() {
+        let cell = |t: &str| vec![para(vec![text(t)], HtmlAlign::Left)];
+        let rows = [
+            vec![cell("abc")],
+            vec![cell("a"), vec![], vec![Block::Rule], cell(&"x".repeat(500))],
+        ];
+        let max = MAX_COLUMN_WEIGHT;
+        assert_eq!(column_weights(&rows), [3, 0, max, max]);
+    }
+
+    #[test]
+    fn marker_column_fits_the_widest_marker() {
+        assert_eq!(marker_column_width([]), MARKER_WIDTH);
+        assert_eq!(marker_column_width([10.0, f32::NAN]), MARKER_WIDTH);
+        assert_eq!(marker_column_width([10.0, 51.5, 40.0]), 51.5);
+    }
+
+    #[test]
+    fn font_sizes_from_the_book_are_bounded() {
+        for size in [0.0, -3.0, f32::NAN, f32::INFINITY, f32::MAX, 1e-20] {
+            let safe = safe_font_size(size);
+            assert!((4.0..=200.0).contains(&safe), "{size} became {safe}");
+        }
+        assert_eq!(safe_font_size(17.0), 17.0);
+    }
+
+    #[test]
+    fn a_one_letter_link_is_hit_across_its_whole_width() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        for align in [
+            HtmlAlign::Left,
+            HtmlAlign::Center,
+            HtmlAlign::Right,
+            HtmlAlign::Justify,
+        ] {
+            let blocks = [para(
+                vec![text("ab"), link("7", "note.xhtml"), text("cd")],
+                align,
+            )];
+            let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+            let rect = glyph_rect(&drawn, '7');
+            for x in [rect.left() + 1.0, rect.right() - 1.0] {
+                let pos = Pos2::new(x, rect.center().y);
+                let (followed, cursor) = click(&ctx, &mut app, &blocks, pos);
+                assert_eq!(followed, ["note.xhtml"], "{align:?}");
+                assert_eq!(cursor, egui::CursorIcon::PointingHand);
+            }
+            for x in [rect.left() - 1.5, rect.right() + 1.5] {
+                let pos = Pos2::new(x, rect.center().y);
+                let (followed, cursor) = click(&ctx, &mut app, &blocks, pos);
+                assert!(followed.is_empty(), "{align:?}");
+                assert_eq!(cursor, egui::CursorIcon::Default);
+            }
+        }
+    }
+
+    #[test]
+    fn links_are_found_on_later_rows() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        for align in [HtmlAlign::Left, HtmlAlign::Right, HtmlAlign::Justify] {
+            let blocks = [Block::Paragraph {
+                inlines: vec![
+                    text(&"some words to wrap ".repeat(12)),
+                    Inline::Break,
+                    text("é "),
+                    link("Z", "https://example.com/"),
+                    text(" end"),
+                ],
+                align,
+                first_indent_em: 1.5,
+            }];
+            let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+            let pos = glyph_rect(&drawn, 'Z').center();
+            let (followed, _) = click(&ctx, &mut app, &blocks, pos);
+            assert_eq!(followed, ["https://example.com/"], "{align:?}");
+        }
+    }
+
+    #[test]
+    fn alignment_places_text_within_the_column() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let mut edges = |align| {
+            let blocks = [para(vec![text("(short)")], align)];
+            let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+            let left = glyph_rect(&drawn, '(').left() - drawn.bounds.left();
+            let right = drawn.bounds.left() + WIDTH - glyph_rect(&drawn, ')').right();
+            (left, right)
+        };
+        let (left, right) = edges(HtmlAlign::Left);
+        assert!(left < 2.0 && right > 100.0, "{left} {right}");
+        let (left, right) = edges(HtmlAlign::Center);
+        assert!((left - right).abs() < 3.0 && left > 100.0, "{left} {right}");
+        let (left, right) = edges(HtmlAlign::Right);
+        assert!(left > 100.0 && right.abs() < 2.0, "{left} {right}");
+    }
+
+    #[test]
+    fn justified_text_fills_the_column_and_keeps_its_first_indent() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let blocks = [Block::Paragraph {
+            inlines: vec![text(&"several plain words to wrap ".repeat(12))],
+            align: HtmlAlign::Justify,
+            first_indent_em: 2.0,
+        }];
+        let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+        let indent = glyph_rect(&drawn, 's').left() - drawn.bounds.left();
+        let expected = 2.0 * app.state.font_size;
+        assert!((indent - expected).abs() < 2.0, "indent is {indent}");
+        let (_, galley) = painted(&drawn).remove(0);
+        assert!(galley.rows.len() > 3);
+        let last = galley.rows.len() - 1;
+        for row in &galley.rows[..last] {
+            assert!((row.size.x - WIDTH).abs() < 2.0, "row is {}", row.size.x);
+        }
+    }
+
+    #[test]
+    fn inline_images_are_drawn_between_the_text() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let blocks = [para(
+            vec![text("above"), picture("pic.png"), text("below")],
+            HtmlAlign::Left,
+        )];
+        let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+        let texts = painted(&drawn);
+        assert_eq!(texts.len(), 2);
+        assert!(texts[1].0.y - texts[0].0.y > 100.0);
+
+        let only = [para(vec![picture("pic.png")], HtmlAlign::Left)];
+        let drawn = frame(&ctx, &mut app, &only, vec![]);
+        assert!(painted(&drawn).is_empty());
+        assert!(drawn.bounds.height() >= 100.0);
+    }
+
+    #[test]
+    fn long_list_numbers_stay_on_one_line() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        app.state.font_size = 40.0;
+        let blocks = [Block::List {
+            ordered: true,
+            start: 98,
+            items: vec![vec![para(vec![text("item")], HtmlAlign::Left)]; 3],
+        }];
+        let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+        let texts = painted(&drawn);
+        assert_eq!(texts.len(), 6);
+        assert!(texts.iter().all(|(_, galley)| galley.rows.len() == 1));
+        // Numbers end at the same place, before the text starts.
+        for pair in texts.chunks(2) {
+            let end = pair[0].0.x + pair[0].1.size().x;
+            assert!((end - (texts[0].0.x + texts[0].1.size().x)).abs() < 1.0);
+            assert!(end <= pair[1].0.x);
+        }
+    }
+
+    #[test]
+    fn table_columns_share_the_width() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let long = "a cell with enough words that it has to wrap in its column";
+        let cell = || vec![para(vec![text(long)], HtmlAlign::Left)];
+        let blocks = [Block::Table(vec![vec![cell(), cell()]])];
+        let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+        let texts = painted(&drawn);
+        assert_eq!(texts.len(), 2);
+        let second = texts[1].0.x - texts[0].0.x;
+        assert!((second - (WIDTH + TABLE_GAP.x) / 2.0).abs() < 2.0);
+        assert!(texts[0].1.size().x < second);
+        assert_eq!(texts[0].0.y, texts[1].0.y);
+    }
+
+    /// A chapter with a bit of everything, including awkward sizes.
+    fn mixed_chapter() -> Vec<Block> {
+        let cell = |t: &str| vec![para(vec![text(t)], HtmlAlign::Left)];
+        let table = |cols: usize| Block::Table(vec![vec![cell("cell text"); cols]; 3]);
+        let sized = |scale: f32| Inline::Text {
+            text: "sized".to_owned(),
+            style: SpanStyle {
+                scale,
+                superscript: true,
+                ..Default::default()
+            },
+            href: None,
+        };
+        vec![
+            para(vec![picture("pic.png")], HtmlAlign::Center),
+            para(vec![text("x"), picture("gone.png")], HtmlAlign::Justify),
+            para(
+                vec![text("a"), link("b", "c.xhtml"), text("d")],
+                HtmlAlign::Center,
+            ),
+            para(
+                vec![sized(0.0), sized(f32::INFINITY), sized(f32::NAN)],
+                HtmlAlign::Right,
+            ),
+            Block::Paragraph {
+                inlines: vec![text("indent")],
+                align: HtmlAlign::Justify,
+                first_indent_em: f32::NAN,
+            },
+            table(2),
+            table(2),
+            table(40),
+            table(40),
+            Block::Table(vec![vec![]]),
+            Block::Table(vec![vec![vec![table(2), table(40)], cell("beside")]]),
+            Block::Quote(vec![table(3), table(3)]),
+            Block::List {
+                ordered: true,
+                start: u64::MAX - 1,
+                items: vec![cell("item"), vec![table(40)], vec![], cell("last")],
+            },
+            Block::List {
+                ordered: true,
+                start: 1,
+                items: vec![cell("item"); 150],
+            },
+        ]
+    }
+
+    #[test]
+    fn a_mixed_chapter_draws_and_then_goes_idle() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let blocks = mixed_chapter();
+        let mut drawn = frame(&ctx, &mut app, &blocks, vec![]);
+        for _ in 0..30 {
+            drawn = frame(&ctx, &mut app, &blocks, vec![]);
+        }
+        assert!(drawn.bounds.is_finite());
+        for viewport in drawn.output.viewport_output.values() {
+            assert!(
+                viewport.repaint_delay > std::time::Duration::ZERO,
+                "still repainting: {:?}",
+                ctx.repaint_causes()
+            );
+        }
+        // egui paints a warning over the page when two widgets share an id.
+        for (_, galley) in painted(&drawn) {
+            assert!(!galley.text().contains("use of"), "{}", galley.text());
+        }
     }
 }
