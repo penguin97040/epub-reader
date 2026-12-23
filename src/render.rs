@@ -19,12 +19,14 @@ use html5ever::tree_builder::{
 use html5ever::{Attribute, ExpandedName, LocalName, QualName, TokenizerResult, local_name};
 use markup5ever_rcdom::{Handle, Node, NodeData};
 
-/// Caps on the work and memory one chapter may use. Real books stay far below
-/// them; past a cap the rest of the chapter is dropped and a note says so.
+/// Caps on the work and memory one chapter may use. They grow with the markup,
+/// so that a chapter is not cut for being long, only for producing far more
+/// than its size can account for. Past a cap the rest of the chapter is
+/// dropped and a note says so.
 struct Limits {
     /// Bytes of markup.
     input: usize,
-    /// Nodes in the parsed tree.
+    /// Nodes in the parsed tree, with every two attributes counted as one more.
     nodes: usize,
     /// Blocks produced, counting list items and table cells.
     blocks: usize,
@@ -34,13 +36,53 @@ struct Limits {
     time: Duration,
 }
 
-const LIMITS: Limits = Limits {
-    input: 32 * 1024 * 1024,
+/// The caps for a short chapter, however little markup it has.
+const MIN_LIMITS: Limits = Limits {
+    input: MAX_INPUT,
     nodes: 400_000,
     blocks: 200_000,
     inlines: 200_000,
     time: Duration::from_secs(2),
 };
+
+/// The caps no chapter may go past. A node takes about 200 bytes, a block with
+/// a short text about 250 and a further inline fragment about 100, so together
+/// they stay within 1 GiB.
+const MAX_LIMITS: Limits = Limits {
+    input: MAX_INPUT,
+    nodes: 3_000_000,
+    blocks: 1_500_000,
+    inlines: 2_000_000,
+    time: Duration::from_secs(5),
+};
+
+const MAX_INPUT: usize = 32 * 1024 * 1024;
+/// The least markup that can stand for one node, block or inline fragment. The
+/// densest is a tag of three bytes and a letter, as in `<p>x`, which makes two
+/// nodes; `<td>x` makes two blocks and `x<br>` two fragments. Closing tags and
+/// real words leave ample room for the elements that the parser adds.
+const MIN_BYTES_PER_ITEM: usize = 2;
+/// Room for elements that every document has, even if the markup leaves them
+/// out: `html`, `head`, `body` and the like.
+const IMPLIED_ITEMS: usize = 8;
+/// Added to the time limit for each MiB. An optimised build needs about half of
+/// this for ordinary markup that is dense with tags.
+const TIME_PER_MIB: Duration = Duration::from_millis(100);
+
+impl Limits {
+    /// The caps for a chapter of `len` bytes.
+    fn for_markup(len: usize) -> Self {
+        let items = len / MIN_BYTES_PER_ITEM + IMPLIED_ITEMS;
+        let mib = len.min(MAX_INPUT).div_ceil(1024 * 1024) as u32;
+        Self {
+            input: MAX_INPUT,
+            nodes: items.clamp(MIN_LIMITS.nodes, MAX_LIMITS.nodes),
+            blocks: items.clamp(MIN_LIMITS.blocks, MAX_LIMITS.blocks),
+            inlines: items.clamp(MIN_LIMITS.inlines, MAX_LIMITS.inlines),
+            time: (MIN_LIMITS.time + TIME_PER_MIB * mib).min(MAX_LIMITS.time),
+        }
+    }
+}
 
 /// Shown at the end of a chapter that went past a limit.
 const CUT_SHORT: &str = "This chapter was cut short because it is too large to show in full.";
@@ -202,7 +244,7 @@ impl Block {
 
 /// Parse a chapter's XHTML into a block tree.
 pub fn parse_blocks(html: &str) -> Vec<Block> {
-    parse_blocks_within(html, &LIMITS)
+    parse_blocks_within(html, &Limits::for_markup(html.len()))
 }
 
 fn parse_blocks_within(html: &str, limits: &Limits) -> Vec<Block> {
@@ -343,6 +385,7 @@ impl TokenSink for TokenFilter {
             }
             TagToken(mut tag) => {
                 tag.attrs.retain_mut(tidy_attribute);
+                tag.attrs.shrink_to_fit();
                 TagToken(tag)
             }
             token => token,
@@ -523,6 +566,8 @@ impl TreeSink for ChapterSink {
     }
 
     fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> Handle {
+        // They take memory too, and are copied when an element is reopened.
+        self.nodes.set(self.nodes.get() + attrs.len() / 2);
         self.new_node(NodeData::Element {
             name,
             attrs: RefCell::new(attrs),
@@ -926,6 +971,7 @@ impl<'a> Walker<'a> {
                                 let mut item = Vec::new();
                                 let inner = group[0].children.borrow();
                                 self.walk_container(&inner, &state, Align::Left, &mut item);
+                                item.shrink_to_fit();
                                 items.push(item);
                             } else {
                                 // Not valid in a list, but common: keep it with the
@@ -1092,7 +1138,8 @@ impl<'a> Walker<'a> {
             Inline::Break => true,
             Inline::Image { .. } => false,
         });
-        let inlines = std::mem::take(line);
+        let mut inlines = std::mem::take(line);
+        inlines.shrink_to_fit();
         if !blank && self.take_block() {
             let paragraph = Block::Paragraph {
                 inlines,
@@ -1265,6 +1312,7 @@ impl<'a> Walker<'a> {
                 }
                 let mut blocks = Vec::new();
                 self.walk_container(&cell.children.borrow(), &state, Align::Left, &mut blocks);
+                blocks.shrink_to_fit();
                 cells.push(blocks);
             }
             if !cells.is_empty() {
@@ -2042,7 +2090,7 @@ mod tests {
     fn untimed() -> Limits {
         Limits {
             time: Duration::MAX,
-            ..LIMITS
+            ..MIN_LIMITS
         }
     }
 
@@ -2164,7 +2212,7 @@ mod tests {
             (
                 Limits {
                     time: Duration::ZERO,
-                    ..LIMITS
+                    ..MIN_LIMITS
                 },
                 1,
             ),
@@ -2202,6 +2250,85 @@ mod tests {
         for input in 0..12 {
             let limits = Limits { input, ..untimed() };
             let _ = parse_blocks_within("<p>ééé</p>", &limits);
+        }
+    }
+
+    /// The caps a chapter gets, without the time limit.
+    fn untimed_for(html: &str) -> Limits {
+        Limits {
+            time: Duration::MAX,
+            ..Limits::for_markup(html.len())
+        }
+    }
+
+    #[test]
+    fn long_chapters_are_shown_in_full() {
+        const MIB: usize = 1024 * 1024;
+        let tagged = "some <i>ital</i> and <b>bold</b> or <a href=\"c.html\">link</a> ".repeat(16);
+        let sentence = "The quick brown fox jumps over the lazy dog. ";
+        for (paragraph, size, lines) in [
+            (format!("<p>{tagged}</p>\n"), 4 * MIB, 1),
+            (
+                format!("<p>{}</p>\n", "A line of verse<br/>".repeat(30)),
+                6 * MIB,
+                30,
+            ),
+            (format!("<p>{}</p>\n", sentence.repeat(3)), 30 * MIB, 1),
+        ] {
+            let count = size / paragraph.len();
+            let html = paragraph.repeat(count);
+            let blocks = parse_blocks_within(&html, &untimed_for(&html));
+            assert!(!is_cut_short(&blocks));
+            assert_eq!(blocks.len(), count);
+            let mut found = 0;
+            for block in &blocks {
+                let Block::Paragraph { inlines, .. } = block else {
+                    panic!("expected paragraph, got {block:?}");
+                };
+                let is_break = |inline: &&Inline| matches!(inline, Inline::Break);
+                found += inlines.iter().filter(is_break).count().max(1);
+            }
+            assert_eq!(found, count * lines);
+        }
+    }
+
+    #[test]
+    fn limits_grow_with_the_markup() {
+        // 85 KB that would fill gigabytes is stopped where it always was.
+        let short = Limits::for_markup(85 * 1024);
+        assert_eq!(short.nodes, MIN_LIMITS.nodes);
+        assert_eq!(short.blocks, MIN_LIMITS.blocks);
+        assert_eq!(short.inlines, MIN_LIMITS.inlines);
+        for len in [MAX_INPUT, usize::MAX] {
+            let long = Limits::for_markup(len);
+            assert_eq!(long.nodes, MAX_LIMITS.nodes);
+            assert_eq!(long.blocks, MAX_LIMITS.blocks);
+            assert_eq!(long.inlines, MAX_LIMITS.inlines);
+            assert_eq!(long.time, MAX_LIMITS.time);
+        }
+
+        // The densest markup, just past the smallest caps.
+        for (open, unit) in [("", "<p>x"), ("", "x<br>"), ("<table><tr>", "<td>x")] {
+            let html = format!("{open}{}", unit.repeat(210_000));
+            let blocks = parse_blocks_within(&html, &untimed_for(&html));
+            assert_eq!(all_text(&blocks).matches('x').count(), 210_000, "{unit}");
+            assert!(!is_cut_short(&blocks), "{unit}");
+        }
+    }
+
+    #[test]
+    fn reopened_attributes_count_towards_the_node_limit() {
+        let limits = Limits {
+            nodes: 100_000,
+            ..untimed()
+        };
+        for (attributes, expected) in [("", true), ("name=b alt=c src=d align=e start=f", false)] {
+            let bold: String = (0..100)
+                .map(|i| format!("<b id=a{i} {attributes}>"))
+                .collect();
+            let html = format!("<p>{bold}{}", "<p>x".repeat(1_000));
+            let (_, whole) = parse_tree(&html, &limits);
+            assert_eq!(whole, expected, "{attributes}");
         }
     }
 
@@ -2273,7 +2400,10 @@ mod tests {
         );
         assert!(tidy_style(&"font-size:larger;".repeat(1_000)).len() <= MAX_STYLE_LEN);
 
-        let (document, _) = parse_tree("<p id=a class=b style='color:red' align=right>x", &LIMITS);
+        let (document, _) = parse_tree(
+            "<p id=a class=b style='color:red' align=right>x",
+            &untimed(),
+        );
         let mut pending = vec![document];
         while let Some(node) = pending.pop() {
             if let NodeData::Element { attrs, .. } = &node.data {
@@ -2316,7 +2446,7 @@ mod tests {
                 let started = Instant::now();
                 let _ = parse_blocks(&html);
                 let start: String = html.chars().take(20).collect();
-                assert!(started.elapsed() < LIMITS.time * 5, "{start}");
+                assert!(started.elapsed() < MAX_LIMITS.time * 2, "{start}");
             }
         });
     }
