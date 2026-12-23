@@ -1,7 +1,8 @@
 //! Local persistence: recent books and reading positions.
 //! Plain JSON in the platform config directory. No cloud, no analytics.
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Write;
@@ -9,19 +10,36 @@ use std::path::{Path, PathBuf};
 
 /// Folder to use for `state.json` instead of the platform config directory.
 const CONFIG_DIR_VAR: &str = "EPUB_READER_CONFIG_DIR";
+/// Most books in the recent list.
+const MAX_RECENTS: usize = 10;
+/// Most books whose reading position is remembered.
+const MAX_POSITIONS: usize = 1000;
+/// Longest title kept in the recent list, in characters.
+const MAX_TITLE: usize = 300;
+/// Longest path kept in the recent list, in characters.
+const MAX_PATH: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Recent {
+    #[serde(default, deserialize_with = "lenient")]
     pub path: String,
+    #[serde(default, deserialize_with = "lenient")]
     pub title: String,
     /// Monotonic open counter, newest first when sorted descending.
+    #[serde(default, deserialize_with = "lenient")]
     pub opened: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
 pub struct Position {
+    #[serde(default, deserialize_with = "lenient")]
     pub chapter: usize,
     /// Vertical scroll fraction within the chapter, 0.0 to 1.0.
+    #[serde(
+        default,
+        deserialize_with = "read_fraction",
+        serialize_with = "write_fraction"
+    )]
     pub fraction: f32,
 }
 
@@ -36,21 +54,21 @@ pub enum Typeface {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_recents")]
     pub recents: Vec<Recent>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_positions")]
     pub positions: HashMap<String, Position>,
-    #[serde(default = "default_font_size")]
+    #[serde(default = "default_font_size", deserialize_with = "lenient")]
     pub font_size: f32,
-    #[serde(default = "default_line_height")]
+    #[serde(default = "default_line_height", deserialize_with = "lenient")]
     pub line_height: f32,
-    #[serde(default = "default_ui_scale")]
+    #[serde(default = "default_ui_scale", deserialize_with = "lenient")]
     pub ui_scale: f32,
-    #[serde(default = "default_column_width")]
+    #[serde(default = "default_column_width", deserialize_with = "lenient")]
     pub column_width: f32,
-    #[serde(default, deserialize_with = "lenient_typeface")]
+    #[serde(default, deserialize_with = "lenient")]
     pub typeface: Typeface,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     next_seq: u64,
     /// File to save to instead of the usual one, set by `load_from_folder`.
     #[serde(skip)]
@@ -73,11 +91,62 @@ fn default_column_width() -> f32 {
     crate::theme::CONTENT_MAX_WIDTH
 }
 
-/// An unknown value means the default, rather than an error that would discard
-/// the whole file.
-fn lenient_typeface<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Typeface, D::Error> {
+/// A value of the wrong type means the type's default, rather than an error
+/// that would discard the whole file. For the sizes that is zero, which
+/// `load_from` then replaces because it is out of range.
+fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
+    deserializer: D,
+) -> Result<T, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Entries that are not recent books at all are skipped.
+fn lenient_recents<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Recent>, D::Error> {
+    let entries: Vec<serde_json::Value> = lenient(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect())
+}
+
+/// Entries that are not positions at all are skipped.
+fn lenient_positions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, Position>, D::Error> {
+    let entries: HashMap<String, serde_json::Value> = lenient(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|(path, entry)| Some((path, serde_json::from_value(entry).ok()?)))
+        .collect())
+}
+
+/// JSON has no way to write NaN or infinity: they become `null`.
+fn safe_fraction(fraction: f32) -> f32 {
+    if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn read_fraction<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    lenient(deserializer).map(safe_fraction)
+}
+
+fn write_fraction<S: Serializer>(fraction: &f32, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f32(safe_fraction(*fraction))
+}
+
+fn usable_path(path: &str) -> bool {
+    !path.is_empty() && path.chars().nth(MAX_PATH).is_none()
+}
+
+/// Cut a title to `MAX_TITLE` characters.
+fn cut_title(title: &mut String) {
+    if let Some((end, _)) = title.char_indices().nth(MAX_TITLE) {
+        title.truncate(end);
+    }
 }
 
 impl Default for State {
@@ -147,6 +216,13 @@ impl State {
         if !(480.0..=900.0).contains(&state.column_width) {
             state.column_width = default_column_width();
         }
+        for recent in &mut state.recents {
+            cut_title(&mut recent.title);
+        }
+        state.tidy_recents();
+        state.trim_positions(MAX_POSITIONS);
+        let newest = state.recents.first().map_or(0, |r| r.opened);
+        state.next_seq = state.next_seq.max(newest);
         state
     }
 
@@ -187,16 +263,60 @@ impl State {
     }
 
     pub fn note_recent(&mut self, path: &str, title: &str) {
-        self.next_seq += 1;
-        let seq = self.next_seq;
         self.recents.retain(|r| r.path != path);
+        if self.next_seq == u64::MAX {
+            self.renumber_recents();
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        let mut title = title.to_owned();
+        cut_title(&mut title);
         self.recents.push(Recent {
             path: path.to_owned(),
-            title: title.to_owned(),
-            opened: seq,
+            title,
+            opened: self.next_seq,
         });
+        self.tidy_recents();
+        // Leave room for the position of the book being opened.
+        let room = usize::from(!self.positions.contains_key(path));
+        self.trim_positions(MAX_POSITIONS - room);
+    }
+
+    /// Drop unusable entries, put the newest first and limit the length.
+    fn tidy_recents(&mut self) {
+        self.recents.retain(|r| usable_path(&r.path));
         self.recents.sort_by_key(|r| std::cmp::Reverse(r.opened));
-        self.recents.truncate(10);
+        self.recents.truncate(MAX_RECENTS);
+    }
+
+    /// Start the open counter again, keeping the order of the list.
+    fn renumber_recents(&mut self) {
+        self.tidy_recents();
+        for (recent, opened) in self.recents.iter_mut().rev().zip(1..) {
+            recent.opened = opened;
+        }
+        self.next_seq = self.recents.len() as u64;
+    }
+
+    /// Forget positions beyond `max`. Books in the recent list are kept, and
+    /// books still at their first page go first. No other order is recorded.
+    fn trim_positions(&mut self, max: usize) {
+        let excess = self.positions.len().saturating_sub(max);
+        if excess == 0 {
+            return;
+        }
+        let mut others: Vec<(bool, String)> = self
+            .positions
+            .iter()
+            .filter(|(path, _)| !self.recents.iter().any(|r| r.path == **path))
+            .map(|(path, position)| {
+                let started = position.chapter > 0 || position.fraction > 0.0;
+                (started, path.clone())
+            })
+            .collect();
+        others.sort_unstable();
+        for (_, path) in others.into_iter().take(excess) {
+            self.positions.remove(&path);
+        }
     }
 
     pub fn forget(&mut self, path: &str) {
@@ -363,5 +483,158 @@ mod tests {
         state.forget("/a.epub");
         assert!(state.recents.is_empty());
         assert!(!state.positions.contains_key("/a.epub"));
+    }
+
+    /// Load a settings file with this text, checking that it was not set aside
+    /// as unreadable.
+    fn load_text(raw: &str) -> State {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, raw).unwrap();
+        let state = State::load_from(&path);
+        assert_eq!(file_names(dir.path()), ["state.json"]);
+        state
+    }
+
+    #[test]
+    fn unsafe_fractions_are_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        for (fraction, expected) in [
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (-2.0, 0.0),
+            (3.0, 1.0),
+            (0.25, 0.25),
+        ] {
+            let mut state = State::default();
+            let position = Position {
+                chapter: 4,
+                fraction,
+            };
+            state.positions.insert("/a.epub".to_owned(), position);
+            state.save_to(&path).unwrap();
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("null"));
+            let loaded = State::load_from(&path).positions["/a.epub"];
+            assert_eq!((loaded.chapter, loaded.fraction), (4, expected));
+        }
+    }
+
+    #[test]
+    fn bad_fractions_are_read_as_the_top() {
+        for bad in ["null", "\"x\"", "[]", "1e300", "-4"] {
+            let state = load_text(&format!(
+                r#"{{"positions": {{"/a.epub": {{"chapter": 2, "fraction": {bad}}}}},
+                "font_size": 22.0}}"#
+            ));
+            assert_eq!(state.positions["/a.epub"].chapter, 2);
+            assert_eq!(state.positions["/a.epub"].fraction, 0.0, "{bad}");
+            assert_eq!(state.font_size, 22.0);
+        }
+    }
+
+    #[test]
+    fn a_bad_value_spoils_only_itself() {
+        let state = load_text(
+            r#"{"recents": [7, {"path": "/a.epub", "title": 5, "opened": -1},
+                {"title": "no path"}, {"path": "/b.epub", "title": "B", "opened": 2}],
+            "positions": {"/a.epub": "x", "/b.epub": {"chapter": -3, "fraction": 0.5}},
+            "font_size": "big", "line_height": null, "ui_scale": [], "column_width": 1e99,
+            "typeface": "serif", "next_seq": 1.5}"#,
+        );
+        let paths: Vec<&str> = state.recents.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["/b.epub", "/a.epub"]);
+        assert_eq!(state.recents[1].title, "");
+        assert_eq!(state.positions.len(), 1);
+        assert_eq!(state.positions["/b.epub"].chapter, 0);
+        assert_eq!(state.positions["/b.epub"].fraction, 0.5);
+        assert_eq!(state.font_size, default_font_size());
+        assert_eq!(state.line_height, default_line_height());
+        assert_eq!(state.ui_scale, default_ui_scale());
+        assert_eq!(state.column_width, default_column_width());
+        assert_eq!(state.typeface, Typeface::Serif);
+        assert_eq!(state.next_seq, 2);
+
+        let state = load_text(r#"{"recents": 1, "positions": [2], "font_size": 22.0}"#);
+        assert!(state.recents.is_empty() && state.positions.is_empty());
+        assert_eq!(state.font_size, 22.0);
+    }
+
+    #[test]
+    fn positions_are_capped_and_recent_books_are_kept() {
+        let mut state = State::default();
+        for i in 0..MAX_POSITIONS + 50 {
+            let position = Position {
+                chapter: usize::from(i >= 100),
+                fraction: 0.0,
+            };
+            state.positions.insert(format!("/{i}.epub"), position);
+        }
+        state.note_recent("/3.epub", "Kept");
+        assert_eq!(state.positions.len(), MAX_POSITIONS);
+        assert!(state.positions.contains_key("/3.epub"));
+        // Only books still at the start were dropped.
+        assert!((100..MAX_POSITIONS + 50).all(|i| {
+            let path = format!("/{i}.epub");
+            state.positions.contains_key(&path)
+        }));
+
+        // A book without a position yet gets room for one.
+        state.note_recent("/new.epub", "New");
+        assert_eq!(state.positions.len(), MAX_POSITIONS - 1);
+
+        state.positions.extend((0..200).map(|i| {
+            let path = format!("/more/{i}.epub");
+            (path, Position::default())
+        }));
+        let loaded = load_text(&serde_json::to_string(&state).unwrap());
+        assert_eq!(loaded.positions.len(), MAX_POSITIONS);
+        assert!(loaded.positions.contains_key("/3.epub"));
+    }
+
+    #[test]
+    fn a_huge_open_counter_is_renumbered() {
+        let mut state = load_text(&format!(
+            r#"{{"recents": [{{"path": "/old", "title": "", "opened": 1}},
+            {{"path": "/new", "title": "", "opened": {max}}}], "next_seq": 5}}"#,
+            max = u64::MAX
+        ));
+        for path in ["/x", "/y"] {
+            state.note_recent(path, "");
+        }
+        let order: Vec<(&str, u64)> = state
+            .recents
+            .iter()
+            .map(|r| (r.path.as_str(), r.opened))
+            .collect();
+        assert_eq!(order, [("/y", 4), ("/x", 3), ("/new", 2), ("/old", 1)]);
+    }
+
+    #[test]
+    fn recent_titles_and_paths_are_limited() {
+        let title = "é".repeat(MAX_TITLE + 5);
+        let longest = "é".repeat(MAX_PATH);
+        let too_long = "p".repeat(MAX_PATH + 1);
+        let mut state = State::default();
+        state.note_recent("", "no path");
+        state.note_recent(&too_long, "long path");
+        state.note_recent(&longest, &title);
+        assert_eq!(state.recents.len(), 1);
+        assert_eq!(state.recents[0].title, "é".repeat(MAX_TITLE));
+
+        let entry = |path: &str, opened: usize| serde_json::json!({"path": path, "title": title, "opened": opened});
+        let mut recents: Vec<_> = (1..=30).map(|i| entry(&format!("/{i}"), i)).collect();
+        recents.push(entry("", 40));
+        recents.push(entry(&too_long, 41));
+        let state = load_text(&serde_json::json!({ "recents": recents }).to_string());
+        assert_eq!(state.recents.len(), MAX_RECENTS);
+        assert_eq!(state.recents[0].path, "/30");
+        assert!(
+            state
+                .recents
+                .iter()
+                .all(|r| r.title.chars().count() == MAX_TITLE)
+        );
     }
 }
