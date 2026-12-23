@@ -14,8 +14,8 @@ use std::process::ExitCode;
 
 use egui::epaint::{ImageDelta, Primitive, Vertex};
 use egui::{
-    Color32, ColorImage, Context, ImageData, Mesh, Pos2, RawInput, Rect, TextureFilter, TextureId,
-    TextureOptions, Vec2, ViewportId,
+    Color32, ColorImage, Context, Event, ImageData, Key, Mesh, Modifiers, Pos2, RawInput, Rect,
+    TextureFilter, TextureId, TextureOptions, Vec2, ViewportId,
 };
 use epub_reader::state::{State, Typeface};
 use epub_reader::theme;
@@ -25,7 +25,7 @@ use image::{ImageFormat, Rgb, RgbImage};
 const USAGE: &str = "usage: snapshot --out <file.png> --config-dir <dir> \
 [--size <W>x<H>] [--scale <pixels per point>] [--book <file>] [--typeface sans|serif] \
 [--screen home|reader|about] [--contents] [--settings] [--chapter <n>] \
-[--scroll <0..1>] [--link <href>] [--frames <n>]";
+[--scroll <0..1>] [--link <href>] [--frames <n>] [--tab <times>]";
 
 /// Longest side of the picture, and of any texture, in pixels.
 const MAX_SIDE: usize = 8192;
@@ -55,6 +55,8 @@ struct Options {
     /// A link to another place in the book, followed before drawing.
     link: Option<String>,
     frames: usize,
+    /// How many times to press Tab, once the frames above are drawn.
+    tabs: usize,
 }
 
 fn main() -> ExitCode {
@@ -85,6 +87,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Options, St
     let mut scroll = None;
     let mut link = None;
     let mut frames = 6;
+    let mut tabs = 0;
 
     while let Some(arg) = args.next() {
         let name = arg.to_string_lossy().into_owned();
@@ -98,7 +101,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Options, St
                 continue;
             }
             "--out" | "--config-dir" | "--size" | "--scale" | "--book" | "--typeface"
-            | "--screen" | "--chapter" | "--scroll" | "--link" | "--frames" => {}
+            | "--screen" | "--chapter" | "--scroll" | "--link" | "--frames" | "--tab" => {}
             _ => return Err(format!("unknown option: {name}\n{USAGE}")),
         }
         let value = args
@@ -144,6 +147,13 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Options, St
                 );
             }
             "--link" => link = Some(text),
+            "--tab" => {
+                tabs = text
+                    .parse()
+                    .ok()
+                    .filter(|tabs| *tabs <= 1000)
+                    .ok_or_else(invalid)?;
+            }
             _ => {
                 frames = text
                     .parse()
@@ -182,6 +192,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Options, St
         scroll,
         link,
         frames,
+        tabs,
     })
 }
 
@@ -210,14 +221,16 @@ fn run(options: &Options) -> Result<String, String> {
     prepare(&mut app, &ctx, options)?;
 
     let mut canvas = Canvas::new(pixels.x as u32, pixels.y as u32);
-    for frame in 1..=options.frames {
+    // One press each frame, then two frames for any scrolling.
+    let frames = options.frames + options.tabs + if options.tabs > 0 { 2 } else { 0 };
+    for frame in 1..=frames {
         let mut output = ctx.run_ui(input(&ctx, options, frame), |ui| app.draw_frame(ui));
         for (id, deltas) in output.textures_delta.set.drain() {
             for delta in deltas {
                 canvas.update_texture(id, &delta);
             }
         }
-        if frame == options.frames {
+        if frame == frames {
             let shapes = std::mem::take(&mut output.shapes);
             for primitive in ctx.tessellate(shapes, output.pixels_per_point) {
                 if let Primitive::Mesh(mesh) = &primitive.primitive {
@@ -287,6 +300,15 @@ fn input(ctx: &Context, options: &Options, frame: usize) -> RawInput {
         time: Some(frame as f64 * FRAME_TIME),
         ..Default::default()
     };
+    if frame > options.frames && frame <= options.frames + options.tabs {
+        input.events.push(Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+    }
     input
         .viewports
         .entry(ViewportId::ROOT)

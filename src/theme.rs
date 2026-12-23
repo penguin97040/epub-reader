@@ -44,15 +44,17 @@ pub fn font_definitions() -> FontDefinitions {
         .unwrap_or_default();
 
     for (name, data) in [
-        (FONT_BODY, GEIST_REGULAR),
-        (FONT_DISPLAY, GEIST_SEMIBOLD),
-        (FONT_MONO, GEIST_MONO),
-        (FONT_SERIF, GEIST_SERIF),
+        (FONT_BODY, FontData::from_static(GEIST_REGULAR)),
+        (FONT_DISPLAY, FontData::from_static(GEIST_SEMIBOLD)),
+        (
+            FONT_MONO,
+            FontData::from_owned(without_ligatures(GEIST_MONO)),
+        ),
+        (FONT_SERIF, FontData::from_static(GEIST_SERIF)),
     ] {
-        fonts.font_data.insert(
-            name.to_owned(),
-            std::sync::Arc::new(FontData::from_static(data)),
-        );
+        fonts
+            .font_data
+            .insert(name.to_owned(), std::sync::Arc::new(data));
 
         // Geist Regular comes next, for Cyrillic that Geist Serif lacks.
         let mut names = vec![name.to_owned()];
@@ -71,6 +73,51 @@ pub fn font_definitions() -> FontDefinitions {
         fonts.families.insert(family, names);
     }
     fonts
+}
+
+/// A copy of a font with its automatic ligatures switched off.
+///
+/// Geist Mono joins runs such as `--`, `!=` and `...` into one glyph that is
+/// only one cell wide, so columns of code no longer line up. egui always shapes
+/// text with the standard features and has no setting for them. Here the
+/// features that join characters are relabelled in the font's substitution
+/// table (`GSUB`) as discretionary ligatures, which are only used on request.
+/// Everything else in the table, such as accent composition, still works.
+///
+/// The font is copied unchanged if its layout is not as expected.
+fn without_ligatures(font: &[u8]) -> Vec<u8> {
+    let mut font = font.to_vec();
+    for start in automatic_ligature_tags(&font).unwrap_or_default() {
+        font[start..start + 4].copy_from_slice(b"dlig");
+    }
+    font
+}
+
+/// Where the feature tags for automatic ligatures and contextual alternates
+/// start. `None` if the font does not have the expected layout.
+fn automatic_ligature_tags(font: &[u8]) -> Option<Vec<usize>> {
+    let tag = |at: usize| font.get(at..)?.first_chunk::<4>();
+    let long = |at: usize| Some(u32::from_be_bytes(*tag(at)?) as usize);
+    let short = |at: usize| {
+        let bytes = font.get(at..)?.first_chunk::<2>()?;
+        Some(usize::from(u16::from_be_bytes(*bytes)))
+    };
+
+    // The table directory: 16 bytes each for tag, checksum, offset and length.
+    let table = (0..short(4)?)
+        .map(|i| 12 + i * 16)
+        .find(|&record| tag(record) == Some(b"GSUB"))?;
+    let gsub = long(table + 8)?;
+    // The feature list: a count, then 6 bytes each for tag and offset.
+    let features = gsub.checked_add(short(gsub.checked_add(6)?)?)?;
+    let mut found = Vec::new();
+    for i in 0..short(features)? {
+        let start = features + 2 + i * 6;
+        if matches!(tag(start)?, b"liga" | b"clig" | b"calt") {
+            found.push(start);
+        }
+    }
+    Some(found)
 }
 
 pub fn visuals() -> Visuals {
@@ -215,12 +262,13 @@ mod tests {
     #[test]
     fn every_named_family_starts_with_its_own_face() {
         let fonts = font_definitions();
+        let mono = without_ligatures(GEIST_MONO);
         for (family, face, data) in [
             (FontFamily::Proportional, FONT_BODY, GEIST_REGULAR),
-            (FontFamily::Monospace, FONT_MONO, GEIST_MONO),
+            (FontFamily::Monospace, FONT_MONO, &mono),
             (named(FONT_BODY), FONT_BODY, GEIST_REGULAR),
             (named(FONT_DISPLAY), FONT_DISPLAY, GEIST_SEMIBOLD),
-            (named(FONT_MONO), FONT_MONO, GEIST_MONO),
+            (named(FONT_MONO), FONT_MONO, &mono),
             (named(FONT_SERIF), FONT_SERIF, GEIST_SERIF),
         ] {
             assert_eq!(fonts.families[&family][0], face);
@@ -229,6 +277,79 @@ mod tests {
                 assert!(fonts.font_data.contains_key(name), "{name}");
             }
         }
+    }
+
+    /// The width of `text` in the mono font, as the app sets the fonts up.
+    fn mono_width(ctx: &egui::Context, text: &str) -> f32 {
+        ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(text.to_owned(), button_font(), TEXT)
+                .size()
+                .x
+        })
+    }
+
+    #[test]
+    fn every_mono_character_keeps_its_own_cell() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(font_definitions());
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+
+        // From many characters, because a galley's size is rounded.
+        let cell = mono_width(&ctx, &"0".repeat(100)) / 100.0;
+        let hyphens = "-".repeat(59);
+        for text in [
+            "-",
+            &hyphens,
+            "!=",
+            "->",
+            "=>",
+            "==",
+            "===",
+            "<=",
+            "...",
+            "//",
+            "www",
+            "<!--",
+            "|||>",
+            "??",
+            "%%",
+            "a != b -> c",
+        ] {
+            let expected = cell * text.chars().count() as f32;
+            let width = mono_width(&ctx, text);
+            assert!(
+                (width - expected).abs() < 0.1,
+                "{text}: {width}, not {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn switching_ligatures_off_changes_only_their_tags() {
+        let changed = without_ligatures(GEIST_MONO);
+        assert_eq!(changed.len(), GEIST_MONO.len());
+        let tags = automatic_ligature_tags(GEIST_MONO).unwrap();
+        assert!(!tags.is_empty());
+        for (i, (new, old)) in changed.iter().zip(GEIST_MONO).enumerate() {
+            let in_tag = tags.iter().any(|&start| (start..start + 4).contains(&i));
+            assert!(in_tag || new == old, "byte {i}");
+        }
+        assert_eq!(automatic_ligature_tags(&changed), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_font_with_an_unexpected_layout_is_left_alone() {
+        // Cut short at various places, and with no substitution table at all.
+        for end in [0, 3, 5, 12, 100, 300] {
+            assert_eq!(without_ligatures(&GEIST_MONO[..end]), &GEIST_MONO[..end]);
+        }
+        let mut wild = GEIST_MONO.to_vec();
+        let table = wild.windows(4).position(|tag| tag == b"GSUB").unwrap();
+        wild[table + 8..table + 12].fill(0xff);
+        assert_eq!(without_ligatures(&wild), wild);
     }
 
     #[test]

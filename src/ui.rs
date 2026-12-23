@@ -11,7 +11,7 @@ use std::sync::Arc;
 use egui::{
     Align, Align2, Color32, ColorImage, Context, CornerRadius, FontFamily, FontId, Frame, Id,
     Image, Key, Layout, Margin, Order, PointerButton, Pos2, Rangef, Rect, Response, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
     ViewportCommand,
 };
 
@@ -29,6 +29,8 @@ const COMPACT_BAR_WIDTH: f32 = 400.0;
 /// Below this width it drops the open button too (Ctrl+O still works).
 const OPEN_BUTTON_WIDTH: f32 = 224.0;
 const TOC_WIDTH: f32 = 190.0;
+/// With less room than this beside the contents, they cover the page instead.
+const MIN_PAGE_WIDTH: f32 = 280.0;
 /// How close to the window edge the pointer must be to resize the window.
 const RESIZE_MARGIN: i8 = 5;
 /// The sidebar cover's key, as stored in the book's assets.
@@ -174,7 +176,7 @@ enum BarAction {
     Contents,
     Bigger,
     Smaller,
-    ToggleSettings,
+    ToggleSettings { by_keyboard: bool },
 }
 
 struct BarOutput {
@@ -812,7 +814,7 @@ impl ReaderApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
-        let (open, contents, settings, back) = ctx.input(|i| {
+        let (open, contents, settings, back, escape) = ctx.input(|i| {
             let command = i.modifiers.command;
             // The side button that browsers use to go back.
             let back = i.pointer.button_pressed(PointerButton::Extra1);
@@ -822,6 +824,7 @@ impl ReaderApp {
                 command && first_press(&i.events, Key::B),
                 command && first_press(&i.events, Key::Comma),
                 back || alt_only && first_press(&i.events, Key::ArrowLeft),
+                i.key_pressed(Key::Escape),
             )
         });
 
@@ -832,11 +835,33 @@ impl ReaderApp {
             reader.show_toc = !reader.show_toc;
         }
         if settings {
-            self.settings_open = !self.settings_open;
+            self.toggle_settings(ctx, true);
+        }
+        // The settings are on top, so they take Escape first.
+        if escape
+            && !self.settings_open
+            && contents_cover_page(ctx)
+            && let Screen::Reader(reader) = &mut self.screen
+            && reader.show_toc
+        {
+            reader.show_toc = false;
+            focus_bar_button(ctx, "contents");
         }
         if back {
             self.go_back();
         }
+    }
+
+    /// Open or close the settings. For keyboard users, focus moves into them
+    /// and then back to their button.
+    fn toggle_settings(&mut self, ctx: &Context, by_keyboard: bool) {
+        self.settings_open = !self.settings_open;
+        if by_keyboard && self.settings_open {
+            ctx.data_mut(|data| data.insert_temp(settings_focus_id(), true));
+        } else if by_keyboard {
+            focus_bar_button(ctx, "settings");
+        }
+        ctx.request_repaint();
     }
 
     /// Draw a thin resize grip on the window edges, since there is no native
@@ -927,9 +952,8 @@ impl ReaderApp {
                     self.state.font_size = (self.state.font_size - 1.0).max(12.0);
                     self.state.save();
                 }
-                BarAction::ToggleSettings => {
-                    self.settings_open = !self.settings_open;
-                    ctx.request_repaint();
+                BarAction::ToggleSettings { by_keyboard } => {
+                    self.toggle_settings(ctx, by_keyboard);
                 }
             }
         }
@@ -964,7 +988,8 @@ impl ReaderApp {
                 let drag = ui.interact(
                     rect,
                     ui.scope_id().with("app_bar_drag"),
-                    Sense::click_and_drag(),
+                    // Not focusable: there is nothing here for the keyboard.
+                    Sense::CLICK | Sense::DRAG,
                 );
                 if drag.drag_started_by(PointerButton::Primary) {
                     ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
@@ -1006,7 +1031,8 @@ impl ReaderApp {
 
                         if is_reader {
                             gap(ui, 4.0);
-                            if icon_button(ui, Icon::Contents, contents_open)
+                            let slot = bar_slot(ui);
+                            if icon_button(ui, "contents", slot, Icon::Contents, contents_open)
                                 .on_hover_text("Contents (Ctrl+B)")
                                 .clicked()
                             {
@@ -1016,7 +1042,8 @@ impl ReaderApp {
 
                         if is_reader || is_about {
                             gap(ui, 4.0);
-                            if icon_button(ui, Icon::Back, false)
+                            let slot = bar_slot(ui);
+                            if icon_button(ui, "library", slot, Icon::Back, false)
                                 .on_hover_text("Library")
                                 .clicked()
                             {
@@ -1029,68 +1056,96 @@ impl ReaderApp {
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if !cfg!(target_os = "macos") {
+                            // Places are taken from the right, but the buttons
+                            // are added from the left, for the Tab key's order.
+                            let window_slots = (!cfg!(target_os = "macos")).then(|| {
                                 gap(ui, 4.0);
-                                if icon_button(ui, Icon::Close, false)
-                                    .on_hover_text("Close")
-                                    .clicked()
-                                {
-                                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                                }
-                                let (icon, tooltip) = if maximized {
-                                    (Icon::Restore, "Restore")
-                                } else {
-                                    (Icon::Maximise, "Maximise")
-                                };
-                                if icon_button(ui, icon, false)
-                                    .on_hover_text(tooltip)
-                                    .clicked()
-                                {
-                                    ui.ctx()
-                                        .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-                                }
-                                if icon_button(ui, Icon::Minimise, false)
-                                    .on_hover_text("Minimise")
-                                    .clicked()
-                                {
-                                    ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
-                                }
+                                let close = bar_slot(ui);
+                                let maximise = bar_slot(ui);
+                                let minimise = bar_slot(ui);
                                 if !compact {
                                     ui.add_space(6.0);
                                     bar_separator(ui);
                                 }
-                            }
+                                [minimise, maximise, close]
+                            });
 
-                            let gear = icon_button(ui, Icon::Settings, settings_open)
-                                .on_hover_text("Settings (Ctrl+,)");
-                            settings_rect = gear.rect;
-                            if gear.clicked() {
-                                actions.push(BarAction::ToggleSettings);
-                            }
-
+                            let settings_slot = bar_slot(ui);
                             gap(ui, 2.0);
-                            if rect.width() >= OPEN_BUTTON_WIDTH
-                                && icon_button(ui, Icon::Open, false)
+                            let open_slot =
+                                (rect.width() >= OPEN_BUTTON_WIDTH).then(|| bar_slot(ui));
+
+                            let pair = 2.0 * (32.0 + ui.spacing().item_spacing.x);
+                            let text_size_slots =
+                                (is_reader && ui.available_width() >= pair).then(|| {
+                                    gap(ui, 2.0);
+                                    let bigger = bar_slot(ui);
+                                    let smaller = bar_slot(ui);
+                                    [smaller, bigger]
+                                });
+
+                            if let Some([smaller, bigger]) = text_size_slots {
+                                if bar_text_button(ui, "smaller", smaller, "A−")
+                                    .on_hover_text("Smaller text")
+                                    .clicked()
+                                {
+                                    actions.push(BarAction::Smaller);
+                                }
+                                if bar_text_button(ui, "bigger", bigger, "A+")
+                                    .on_hover_text("Bigger text")
+                                    .clicked()
+                                {
+                                    actions.push(BarAction::Bigger);
+                                }
+                            }
+
+                            if let Some(slot) = open_slot
+                                && icon_button(ui, "open", slot, Icon::Open, false)
                                     .on_hover_text("Open book (Ctrl+O)")
                                     .clicked()
                             {
                                 actions.push(BarAction::Open);
                             }
 
-                            let pair = 2.0 * (32.0 + ui.spacing().item_spacing.x);
-                            if is_reader && ui.available_width() >= pair {
-                                gap(ui, 2.0);
-                                if bar_text_button(ui, "A+")
-                                    .on_hover_text("Bigger text")
+                            let gear = icon_button(
+                                ui,
+                                "settings",
+                                settings_slot,
+                                Icon::Settings,
+                                settings_open,
+                            )
+                            .on_hover_text("Settings (Ctrl+,)");
+                            settings_rect = gear.rect;
+                            if gear.clicked() {
+                                actions.push(BarAction::ToggleSettings {
+                                    by_keyboard: !gear.clicked_by(PointerButton::Primary),
+                                });
+                            }
+
+                            if let Some([minimise, maximise, close]) = window_slots {
+                                if icon_button(ui, "minimise", minimise, Icon::Minimise, false)
+                                    .on_hover_text("Minimise")
                                     .clicked()
                                 {
-                                    actions.push(BarAction::Bigger);
+                                    ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
                                 }
-                                if bar_text_button(ui, "A−")
-                                    .on_hover_text("Smaller text")
+                                let (icon, tooltip) = if maximized {
+                                    (Icon::Restore, "Restore")
+                                } else {
+                                    (Icon::Maximise, "Maximise")
+                                };
+                                if icon_button(ui, "maximise", maximise, icon, false)
+                                    .on_hover_text(tooltip)
                                     .clicked()
                                 {
-                                    actions.push(BarAction::Smaller);
+                                    ui.ctx()
+                                        .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                                }
+                                if icon_button(ui, "close", close, Icon::Close, false)
+                                    .on_hover_text("Close")
+                                    .clicked()
+                                {
+                                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                                 }
                             }
 
@@ -1165,9 +1220,17 @@ impl ReaderApp {
                     .show(ui, |ui| {
                         ui.set_min_width(width);
                         ui.set_max_width(width);
+                        // Focus outlines reach into the padding.
+                        ui.set_clip_rect(ui.clip_rect().expand2(PADDING.sum() / 2.0));
 
+                        // egui measures a new window first, with its controls off.
+                        let take_focus = ui.is_enabled()
+                            && ctx
+                                .data_mut(|data| data.remove_temp::<bool>(settings_focus_id()))
+                                .is_some();
                         setting_row(ui, "Typeface", |ui| {
-                            if let Some(typeface) = typeface_choice(ui, self.state.typeface) {
+                            let current = self.state.typeface;
+                            if let Some(typeface) = typeface_choice(ui, current, take_focus) {
                                 self.state.typeface = typeface;
                                 self.state.save();
                             }
@@ -1279,8 +1342,8 @@ impl ReaderApp {
         {
             self.settings_open = false;
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.settings_open = false;
+        if self.settings_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.toggle_settings(ctx, true);
         }
 
         if reset {
@@ -1376,6 +1439,7 @@ impl ReaderApp {
                                                 },
                                             )
                                             .inner;
+                                        focus_outline(ui, &label);
                                         let clicked = label.clicked();
                                         label
                                             .on_hover_text(&recent.path)
@@ -1508,14 +1572,43 @@ impl ReaderApp {
             _ => (false, Arc::default(), None),
         };
 
+        let toc_covers_page = show_toc && contents_cover_page(&ctx);
+
+        // The bar's place is taken now, but its buttons are added after the
+        // contents and the page, for the Tab key's order.
+        let bottom_bar = |ui: &mut Ui| {
+            egui::Panel::bottom("reader_bottom")
+                .frame(
+                    Frame::NONE
+                        .fill(theme::BLACK)
+                        .inner_margin(Margin::symmetric(16, 8)),
+                )
+                .show(ui, |ui| {
+                    let height =
+                        ui.fonts_mut(|f| f.row_height(&theme::button_font())) + NB_BUTTON_PADDING.y;
+                    let size = Vec2::new(ui.available_width(), height);
+                    ui.allocate_exact_size(size, Sense::hover()).0
+                })
+                .inner
+        };
+        // Beside the contents if there is room, otherwise the full width.
+        let full_width_bar = toc_covers_page.then(|| bottom_bar(ui));
+
         if show_toc {
+            let width = if toc_covers_page {
+                ui.available_width()
+            } else {
+                TOC_WIDTH
+            };
             egui::Panel::left("reader_toc")
                 .frame(
                     Frame::NONE
                         .fill(theme::BLACK)
                         .inner_margin(Margin::symmetric(8, 0)),
                 )
-                .exact_size(TOC_WIDTH)
+                .exact_size(width)
+                .resizable(false)
+                .show_separator_line(!toc_covers_page)
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.add_space(12.0);
@@ -1547,53 +1640,7 @@ impl ReaderApp {
             _ => 0,
         };
 
-        egui::Panel::bottom("reader_bottom")
-            .frame(
-                Frame::NONE
-                    .fill(theme::BLACK)
-                    .inner_margin(Margin::symmetric(16, 8)),
-            )
-            .show(ui, |ui| {
-                let fraction = self.reader_fraction();
-                let chapter = match &self.screen {
-                    Screen::Reader(r) => r.chapter,
-                    _ => 0,
-                };
-                ui.horizontal(|ui| {
-                    if nb_button(ui, "Previous", false).clicked() {
-                        chapter_delta -= 1;
-                    }
-                    let overall = if chapters > 0 {
-                        ((chapter as f32 + fraction) / chapters as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if nb_button(ui, "Next", false).clicked() {
-                            chapter_delta += 1;
-                        }
-                        ui.add_space(12.0);
-                        let width = ui.available_width();
-                        // No progress bar rather than one over the buttons.
-                        if width < 24.0 {
-                            return;
-                        }
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::new(width, 10.0), Sense::hover());
-                        let bar = Rect::from_min_max(
-                            Pos2::new(rect.left(), rect.center().y - 1.0),
-                            Pos2::new(rect.right(), rect.center().y + 1.0),
-                        );
-                        ui.painter()
-                            .rect_filled(bar, CornerRadius::ZERO, theme::LINE);
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(bar.min, Vec2::new(bar.width() * overall, 2.0)),
-                            CornerRadius::ZERO,
-                            theme::BEAK,
-                        );
-                    });
-                });
-            });
+        let bar_rect = full_width_bar.unwrap_or_else(|| bottom_bar(ui));
 
         // Keep the scrollbar clear of the window's resize edge.
         let edge = if cfg!(target_os = "macos") {
@@ -1607,6 +1654,10 @@ impl ReaderApp {
                 ..Margin::ZERO
             }))
             .show(ui, |ui| {
+                // Its place in the chapter is kept until it is seen again.
+                if toc_covers_page {
+                    return Vec::new();
+                }
                 let (chapter_index, restore, anchor, pending_offset, base) = match &mut self.screen
                 {
                     Screen::Reader(reader) => {
@@ -1688,6 +1739,44 @@ impl ReaderApp {
             })
             .inner;
 
+        let bar_layout = Layout::left_to_right(Align::Center);
+        let mut bar = ui.new_child(UiBuilder::new().max_rect(bar_rect).layout(bar_layout));
+        if nb_button(&mut bar, "Previous", false).clicked() {
+            chapter_delta -= 1;
+        }
+        let chapter = match &self.screen {
+            Screen::Reader(reader) => reader.chapter,
+            _ => 0,
+        };
+        let overall = if chapters > 0 {
+            ((chapter as f32 + self.reader_fraction()) / chapters as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        bar.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if nb_button(ui, "Next", false).clicked() {
+                chapter_delta += 1;
+            }
+            ui.add_space(12.0);
+            let width = ui.available_width();
+            // No progress bar rather than one over the buttons.
+            if width < 24.0 {
+                return;
+            }
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 10.0), Sense::hover());
+            let bar = Rect::from_min_max(
+                Pos2::new(rect.left(), rect.center().y - 1.0),
+                Pos2::new(rect.right(), rect.center().y + 1.0),
+            );
+            ui.painter()
+                .rect_filled(bar, CornerRadius::ZERO, theme::LINE);
+            ui.painter().rect_filled(
+                Rect::from_min_size(bar.min, Vec2::new(bar.width() * overall, 2.0)),
+                CornerRadius::ZERO,
+                theme::BEAK,
+            );
+        });
+
         for action in drawn {
             match action {
                 LinkAction::External(url) => {
@@ -1705,6 +1794,10 @@ impl ReaderApp {
             && chapter < chapters
         {
             self.go_to(chapter, anchor);
+            if toc_covers_page && let Screen::Reader(reader) = &mut self.screen {
+                reader.show_toc = false;
+                ctx.request_repaint();
+            }
         }
         if chapter_delta != 0
             && let Screen::Reader(reader) = &self.screen
@@ -1809,6 +1902,7 @@ fn toc_node(
             .selectable(false)
             .sense(Sense::click()),
         );
+        focus_outline(ui, &response);
         let response = response.on_hover_text(label.as_ref());
         if response.clicked() {
             *jump = Some((node.chapter, node.fragment.clone()));
@@ -1824,6 +1918,35 @@ fn toc_node(
 }
 
 // -- shared widgets -------------------------------------------------------
+
+/// Whether the window is too narrow to show the contents beside the page.
+fn contents_cover_page(ctx: &Context) -> bool {
+    ctx.content_rect().width() < TOC_WIDTH + MIN_PAGE_WIDTH
+}
+
+/// Outline a control that has keyboard focus, per style guide §5.6, and bring
+/// it into view when the focus arrives.
+fn focus_outline(ui: &Ui, response: &Response) {
+    const GAP: f32 = 3.0;
+    const WIDTH: f32 = 2.0;
+    if !response.has_focus() {
+        return;
+    }
+    let mut outline = response.rect.expand(GAP + WIDTH);
+    if response.gained_focus() {
+        ui.scroll_to_rect_animation(outline, None, egui::style::ScrollAnimation::none());
+    }
+    // Closer to a control at the window's side, rather than cut off.
+    let visible = ui.clip_rect().x_range();
+    outline.min.x = outline.min.x.max(visible.min);
+    outline.max.x = outline.max.x.min(visible.max);
+    ui.painter().rect_stroke(
+        outline,
+        CornerRadius::ZERO,
+        Stroke::new(WIDTH, theme::BEAK),
+        StrokeKind::Inside,
+    );
+}
 
 fn muted_label(text: &str) -> RichText {
     RichText::new(text.to_uppercase())
@@ -1846,7 +1969,7 @@ fn column<R>(ui: &mut Ui, max_width: f32, add_contents: impl FnOnce(&mut Ui) -> 
 }
 
 /// A licence in small monospace type. Its lines of dashes are drawn as rules,
-/// because Geist Mono joins runs of hyphens into ligatures.
+/// which match the other dividers and never wrap.
 fn licence_text(ui: &mut Ui, text: &str) {
     let font = FontId::new(11.0, FontFamily::Name(theme::FONT_MONO.into()));
     let (dash, row) = ui.fonts_mut(|f| (f.glyph_width(&font, '-'), f.row_height(&font)));
@@ -1892,11 +2015,32 @@ enum Icon {
     Close,
 }
 
+/// Take the place of a title-bar button.
+fn bar_slot(ui: &mut Ui) -> Rect {
+    ui.allocate_exact_size(Vec2::new(32.0, 30.0), Sense::hover())
+        .0
+}
+
+fn bar_button_id(name: &str) -> Id {
+    Id::unique(("bar_button", name))
+}
+
+/// Where a request to move keyboard focus into the settings waits until they
+/// are next drawn.
+fn settings_focus_id() -> Id {
+    Id::unique("settings_focus")
+}
+
+/// Give a title-bar button keyboard focus.
+fn focus_bar_button(ctx: &Context, name: &str) {
+    ctx.memory_mut(|memory| memory.request_focus(bar_button_id(name)));
+}
+
 /// Flat 32 × 30 icon button, matching MD Viewer's toolbar.
-fn icon_button(ui: &mut Ui, icon: Icon, active: bool) -> Response {
+fn icon_button(ui: &Ui, name: &str, rect: Rect, icon: Icon, active: bool) -> Response {
     // Sense drag as well as click so a drag that starts on a button does not
     // fall through to the title-bar drag region behind it.
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(32.0, 30.0), Sense::click_and_drag());
+    let response = ui.interact(rect, bar_button_id(name), Sense::click_and_drag());
     let hovered = response.hovered();
     if hovered {
         ui.painter()
@@ -1910,6 +2054,7 @@ fn icon_button(ui: &mut Ui, icon: Icon, active: bool) -> Response {
         theme::MUTED
     };
     draw_icon(ui.painter(), icon, rect, colour);
+    focus_outline(ui, &response);
     if hovered {
         ui.ctx().request_repaint();
     }
@@ -2033,11 +2178,11 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, rect: Rect, colour: Color32) {
     }
 }
 
-fn bar_text_button(ui: &mut Ui, label: &str) -> Response {
+fn bar_text_button(ui: &Ui, name: &str, rect: Rect, label: &str) -> Response {
     let galley =
         ui.painter()
             .layout_no_wrap(label.to_owned(), theme::button_font(), Color32::PLACEHOLDER);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(32.0, 30.0), Sense::click_and_drag());
+    let response = ui.interact(rect, bar_button_id(name), Sense::click_and_drag());
     let hovered = response.hovered();
     if hovered {
         ui.painter()
@@ -2046,6 +2191,7 @@ fn bar_text_button(ui: &mut Ui, label: &str) -> Response {
     let colour = if hovered { theme::TEXT } else { theme::MUTED };
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, colour);
+    focus_outline(ui, &response);
     if hovered {
         ui.ctx().request_repaint();
     }
@@ -2092,7 +2238,7 @@ fn stepper(ui: &mut Ui, value: &str, minus_enabled: bool, plus_enabled: bool) ->
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            let minus = step_button(ui, "−", minus_enabled).clicked();
+            let minus = step_button(ui, "−", minus_enabled);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(46.0, 24.0), Sense::hover());
             ui.painter().rect_stroke(
                 rect,
@@ -2107,8 +2253,11 @@ fn stepper(ui: &mut Ui, value: &str, minus_enabled: bool, plus_enabled: bool) ->
                 theme::button_font(),
                 theme::TEXT,
             );
-            let plus = step_button(ui, "+", plus_enabled).clicked();
-            (minus, plus)
+            let plus = step_button(ui, "+", plus_enabled);
+            // Last, so that nothing is drawn over the outline.
+            focus_outline(ui, &minus);
+            focus_outline(ui, &plus);
+            (minus.clicked(), plus.clicked())
         })
         .inner
     })
@@ -2119,7 +2268,8 @@ fn step_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     let sense = if enabled {
         Sense::click()
     } else {
-        Sense::hover()
+        // Reaching the limit must not drop the keyboard focus.
+        Sense::focusable_noninteractive()
     };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), sense);
     if enabled && response.hovered() {
@@ -2147,8 +2297,10 @@ fn step_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
 }
 
 /// Sans and Serif side by side, as wide as a stepper. Returns a new choice.
-fn typeface_choice(ui: &mut Ui, current: Typeface) -> Option<Typeface> {
+/// `take_focus` moves keyboard focus to the current one.
+fn typeface_choice(ui: &mut Ui, current: Typeface, take_focus: bool) -> Option<Typeface> {
     let mut chosen = None;
+    let mut focused = None;
     for (typeface, label) in [(Typeface::Sans, "Sans"), (Typeface::Serif, "Serif")] {
         let (rect, response) = ui.allocate_exact_size(Vec2::new(47.0, 24.0), Sense::click());
         if response.hovered() {
@@ -2177,6 +2329,16 @@ fn typeface_choice(ui: &mut Ui, current: Typeface) -> Option<Typeface> {
         if response.clicked() && typeface != current {
             chosen = Some(typeface);
         }
+        if take_focus && typeface == current {
+            response.request_focus();
+        }
+        if response.has_focus() {
+            focused = Some(response);
+        }
+    }
+    // Last, so that nothing is drawn over the outline.
+    if let Some(response) = focused {
+        focus_outline(ui, &response);
     }
     chosen
 }
@@ -2199,6 +2361,7 @@ fn link_button(ui: &mut Ui, label: &str) -> Response {
             .hline(rect.left()..=rect.right(), y, Stroke::new(1.0, theme::TEXT));
         ui.ctx().request_repaint();
     }
+    focus_outline(ui, &response);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -2292,6 +2455,9 @@ fn barcode(ui: &mut Ui, text: &str, size: f32) {
     }
 }
 
+/// Space around the text of a button, both sides together.
+const NB_BUTTON_PADDING: Vec2 = Vec2::new(28.0, 18.0);
+
 /// Square, flat button per style guide §5.6.
 fn nb_button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     let text = label.to_uppercase();
@@ -2299,7 +2465,7 @@ fn nb_button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     let galley = ui
         .painter()
         .layout_no_wrap(text, theme::button_font(), Color32::PLACEHOLDER);
-    let size = galley.size() + Vec2::new(28.0, 18.0);
+    let size = galley.size() + NB_BUTTON_PADDING;
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hovered = response.hovered();
     let (bg, fg) = if primary {
@@ -2327,6 +2493,7 @@ fn nb_button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     );
     let text_pos = rect.center() - galley.size() / 2.0;
     ui.painter().galley(text_pos, galley, fg);
+    focus_outline(ui, &response);
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if hovered {
         ui.ctx().request_repaint();

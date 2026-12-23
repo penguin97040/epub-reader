@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use egui::epaint::TextShape;
 use egui::{
-    Color32, Context, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect,
-    Shape, Theme, Vec2,
+    Color32, Context, Event, FullOutput, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect,
+    Shape, Stroke, Theme, Vec2,
 };
 use epub_reader::state::{State, Typeface};
 use epub_reader::theme;
@@ -517,4 +517,326 @@ fn contents_entries_lead_to_their_place() {
         assert_at_top(&output, text);
         assert_eq!(marked_entries(&output), [entry]);
     }
+}
+
+/// One frame in which a key goes down.
+fn press(ctx: &Context, app: &mut ReaderApp, size: Vec2, key: Key) -> FullOutput {
+    let input = RawInput {
+        events: vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    frame(ctx, app, size, input)
+}
+
+/// The focus outlines painted, which are the only strokes this thick.
+fn outlines(output: &FullOutput) -> Vec<Rect> {
+    output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Rect(shape) if shape.stroke == Stroke::new(2.0, theme::BEAK) => Some(shape.rect),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The area a piece of text is painted in.
+#[track_caller]
+fn text_rect(output: &FullOutput, wanted: &str) -> Rect {
+    let text = find_text(output, wanted);
+    Rect::from_min_size(text.pos, text.galley.size())
+}
+
+/// Press Tab until the outline is around `label`.
+#[track_caller]
+fn tab_to(ctx: &Context, app: &mut ReaderApp, size: Vec2, label: &str) {
+    for _ in 0..40 {
+        let output = press(ctx, app, size, Key::Tab);
+        let around = outlines(&output);
+        assert!(around.len() <= 1, "{around:?}");
+        if let [outline] = around[..]
+            && outline.contains_rect(text_rect(&output, label))
+        {
+            return;
+        }
+    }
+    panic!("Tab never reached {label:?}");
+}
+
+fn bar_button(name: &str) -> Id {
+    Id::unique(("bar_button", name))
+}
+
+fn focused(ctx: &Context) -> Option<Id> {
+    ctx.memory(|memory| memory.focused())
+}
+
+fn has_area(ctx: &Context, name: &str) -> bool {
+    ctx.memory(|memory| {
+        memory
+            .areas()
+            .visible_layer_ids()
+            .iter()
+            .any(|layer| layer.id == Id::unique(name))
+    })
+}
+
+#[test]
+fn tab_visits_the_title_bar_from_left_to_right() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(dir.path(), Typeface::Sans);
+    app.try_open_book(book_in(dir.path()), &ctx).unwrap();
+    let size = Vec2::new(1100.0, 760.0);
+    let output = frame(&ctx, &mut app, size, RawInput::default());
+    assert!(outlines(&output).is_empty());
+
+    let mut names = vec![
+        "contents", "library", "smaller", "bigger", "open", "settings",
+    ];
+    if !cfg!(target_os = "macos") {
+        names.extend(["minimise", "maximise", "close"]);
+    }
+    let mut left = 0.0;
+    for name in names {
+        let output = press(&ctx, &mut app, size, Key::Tab);
+        assert_eq!(focused(&ctx), Some(bar_button(name)), "{name}");
+        let [outline] = outlines(&output)[..] else {
+            panic!("{name} has no outline");
+        };
+        assert!(outline.left() > left, "{name}");
+        left = outline.left();
+    }
+}
+
+#[test]
+fn tab_reaches_the_main_button_and_enter_activates_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(dir.path(), Typeface::Sans);
+    let size = Vec2::new(1100.0, 760.0);
+    frame(&ctx, &mut app, size, RawInput::default());
+    tab_to(&ctx, &mut app, size, "OPEN BOOK");
+
+    // The button itself opens the system's file picker, so ask egui whether
+    // Enter counts as a click, without drawing the app.
+    let id = focused(&ctx).unwrap();
+    for (key, clicks) in [(Key::Enter, true), (Key::Space, true), (Key::A, false)] {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events: vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut clicked = false;
+        let mut output = ctx.run_ui(input, |_| {
+            clicked = ctx.read_response(id).unwrap().clicked();
+        });
+        output.textures_delta.clear();
+        assert_eq!(clicked, clicks, "{key:?}");
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        // Draw the button again, with no key pressed.
+        frame(&ctx, &mut app, size, RawInput::default());
+    }
+}
+
+#[test]
+fn recent_books_and_page_buttons_work_from_the_keyboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(dir.path(), Typeface::Sans);
+    app.try_open_book(book_in(dir.path()), &ctx).unwrap();
+    app.show_home();
+    let size = Vec2::new(1100.0, 760.0);
+    frame(&ctx, &mut app, size, RawInput::default());
+    tab_to(&ctx, &mut app, size, "Fixture");
+    press(&ctx, &mut app, size, Key::Enter);
+    let text = painted_text(&ctx, &mut app, size);
+    assert_painted(&text, &["Opening heading"]);
+
+    tab_to(&ctx, &mut app, size, "NEXT");
+    press(&ctx, &mut app, size, Key::Space);
+    let text = painted_text(&ctx, &mut app, size);
+    assert_painted(&text, &["Closing heading"]);
+}
+
+#[test]
+fn the_settings_take_and_return_keyboard_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(dir.path(), Typeface::Serif);
+    let size = Vec2::new(520.0, 480.0);
+    frame(&ctx, &mut app, size, RawInput::default());
+    let settings = bar_button("settings");
+    while focused(&ctx) != Some(settings) {
+        press(&ctx, &mut app, size, Key::Tab);
+    }
+    press(&ctx, &mut app, size, Key::Enter);
+    // Long enough for the popover to fade in.
+    let mut output = frame(&ctx, &mut app, size, RawInput::default());
+    for _ in 0..4 * FRAMES {
+        output = frame(&ctx, &mut app, size, RawInput::default());
+    }
+    assert!(has_area(&ctx, "settings_popover"));
+    // The current choice has the focus, so a held Enter changes nothing.
+    assert!(outlines(&output)[0].contains_rect(text_rect(&output, "Serif")));
+
+    // Every control can be reached, and focus then leaves for the title bar.
+    tab_to(&ctx, &mut app, size, "RESET");
+    tab_to(&ctx, &mut app, size, "ABOUT & LICENCES");
+    press(&ctx, &mut app, size, Key::Tab);
+    frame(&ctx, &mut app, size, RawInput::default());
+    assert_eq!(focused(&ctx), Some(bar_button("open")));
+
+    press(&ctx, &mut app, size, Key::Escape);
+    frame(&ctx, &mut app, size, RawInput::default());
+    assert!(!has_area(&ctx, "settings_popover"));
+    assert_eq!(focused(&ctx), Some(settings));
+}
+
+#[test]
+fn a_stepper_keeps_focus_at_its_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(dir.path(), Typeface::Sans);
+    app.state.font_size = 39.0;
+    app.set_settings_open(true);
+    let size = Vec2::new(1100.0, 760.0);
+    for _ in 0..FRAMES {
+        frame(&ctx, &mut app, size, RawInput::default());
+    }
+    tab_to(&ctx, &mut app, size, "+");
+    let id = focused(&ctx);
+    for _ in 0..3 {
+        press(&ctx, &mut app, size, Key::Enter);
+    }
+    assert_eq!(app.state.font_size, 40.0);
+    assert!(id.is_some());
+    assert_eq!(focused(&ctx), id);
+}
+
+#[test]
+fn contents_cover_the_page_only_in_a_narrow_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(dir.path(), Typeface::Sans);
+    app.try_open_book(book_in(dir.path()), &ctx).unwrap();
+    for (width, covered) in [
+        (1100.0, false),
+        (470.0, false),
+        (469.0, true),
+        (260.0, true),
+    ] {
+        let size = Vec2::new(width, 480.0);
+        app.set_contents_open(true);
+        let text = painted_text(&ctx, &mut app, size);
+        assert_painted(&text, &["Second entry", "PREVIOUS", "NEXT"]);
+        assert_eq!(!text.contains("Opening heading"), covered, "{width}");
+
+        // Escape closes the contents only where they are in the way.
+        press(&ctx, &mut app, size, Key::Escape);
+        let text = painted_text(&ctx, &mut app, size);
+        assert_painted(&text, &["Opening heading"]);
+        assert_eq!(!text.contains("Second entry"), covered, "{width}");
+    }
+}
+
+#[test]
+fn choosing_an_entry_uncovers_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(dir.path(), Typeface::Sans);
+    app.try_open_book(book_in(dir.path()), &ctx).unwrap();
+    for (size, stays) in [
+        (Vec2::new(375.0, 600.0), false),
+        (Vec2::new(1100.0, 760.0), true),
+    ] {
+        app.set_contents_open(true);
+        painted_text(&ctx, &mut app, size);
+        let output = frame(&ctx, &mut app, size, RawInput::default());
+        let entry = text_rect(&output, "Second entry").center();
+        for pressed in [true, false] {
+            let input = RawInput {
+                events: vec![
+                    Event::PointerMoved(entry),
+                    Event::PointerButton {
+                        pos: entry,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            frame(&ctx, &mut app, size, input);
+        }
+        let text = painted_text(&ctx, &mut app, size);
+        assert_painted(&text, &["Closing heading"]);
+        assert_eq!(text.contains("CONTENTS"), stays);
+    }
+}
+
+#[test]
+fn escape_closes_the_settings_before_the_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(dir.path(), Typeface::Sans);
+    app.try_open_book(book_in(dir.path()), &ctx).unwrap();
+    app.set_contents_open(true);
+    app.set_settings_open(true);
+    let size = Vec2::new(375.0, 600.0);
+    painted_text(&ctx, &mut app, size);
+    press(&ctx, &mut app, size, Key::Escape);
+    let text = painted_text(&ctx, &mut app, size);
+    assert!(!text.contains("TYPEFACE") && text.contains("Second entry"));
+    press(&ctx, &mut app, size, Key::Escape);
+    let text = painted_text(&ctx, &mut app, size);
+    assert!(!text.contains("Second entry"));
+    assert_eq!(focused(&ctx), Some(bar_button("contents")));
+}
+
+#[test]
+fn page_buttons_never_overlap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(dir.path(), Typeface::Sans);
+    app.try_open_book(book_in(dir.path()), &ctx).unwrap();
+    // The smallest window, 520 points wide, at UI scales of 100% to 200%.
+    for width in [520.0, 347.0, 260.0] {
+        for contents in [false, true] {
+            app.set_contents_open(contents);
+            let size = Vec2::new(width, 480.0);
+            painted_text(&ctx, &mut app, size);
+            let output = frame(&ctx, &mut app, size, RawInput::default());
+            let previous = text_rect(&output, "PREVIOUS");
+            let next = text_rect(&output, "NEXT");
+            // Each has 14 points of button around its text.
+            assert!(previous.right() + 28.0 < next.left(), "{width}");
+            assert!(next.right() + 14.0 < width, "{width}");
+        }
+    }
+}
+
+#[test]
+fn covering_the_page_keeps_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_in(dir.path(), Typeface::Sans);
+    app.try_open_book(book_in(dir.path()), &ctx).unwrap();
+    // Short enough for the chapter to scroll.
+    let size = Vec2::new(375.0, 200.0);
+    let text = "Opening heading";
+    painted_text(&ctx, &mut app, size);
+    let top = text_rect(&frame(&ctx, &mut app, size, RawInput::default()), text);
+    app.scroll_to_fraction(0.2);
+    painted_text(&ctx, &mut app, size);
+    let before = text_rect(&frame(&ctx, &mut app, size, RawInput::default()), text);
+    assert!(before.top() < top.top());
+
+    app.set_contents_open(true);
+    painted_text(&ctx, &mut app, size);
+    press(&ctx, &mut app, size, Key::Escape);
+    let after = text_rect(&frame(&ctx, &mut app, size, RawInput::default()), text);
+    assert_eq!(after, before);
 }
