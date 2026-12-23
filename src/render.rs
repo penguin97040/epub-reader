@@ -1,9 +1,72 @@
 //! XHTML → block tree. Book markup is untrusted, so this parser never panics:
 //! anything it does not understand is rendered as plain text or skipped.
 
-use html5ever::tendril::TendrilSink;
-use html5ever::{local_name, parse_document};
-use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{
+    BufferQueue, CharacterTokens, CommentToken, EOFToken, ParseError, StartTag, Tag, TagToken,
+    Token, TokenSink, TokenSinkResult, Tokenizer,
+};
+use html5ever::tree_builder::{
+    AppendNode, AppendText, ElementFlags, NodeOrText, QuirksMode, Tracer, TreeBuilder, TreeSink,
+};
+use html5ever::{Attribute, ExpandedName, LocalName, QualName, TokenizerResult, local_name};
+use markup5ever_rcdom::{Handle, Node, NodeData};
+
+/// Caps on the work and memory one chapter may use. Real books stay far below
+/// them; past a cap the rest of the chapter is dropped and a note says so.
+struct Limits {
+    /// Bytes of markup.
+    input: usize,
+    /// Nodes in the parsed tree.
+    nodes: usize,
+    /// Blocks produced, counting list items and table cells.
+    blocks: usize,
+    /// Inline fragments produced.
+    inlines: usize,
+    /// Time spent parsing, for markup that is slow without being large.
+    time: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    input: 32 * 1024 * 1024,
+    nodes: 400_000,
+    blocks: 200_000,
+    inlines: 200_000,
+    time: Duration::from_secs(2),
+};
+
+/// Shown at the end of a chapter that went past a limit.
+const CUT_SHORT: &str = "This chapter was cut short because it is too large to show in full.";
+
+/// Bytes handed to the parser between checks of the limits.
+const PIECE_LEN: usize = 4096;
+/// Elements the parser may hold open before further ones are flattened.
+const MAX_OPEN: usize = 256;
+/// The same for formatting elements, which the parser reopens in every
+/// paragraph for as long as they stay unclosed.
+const MAX_OPEN_FORMATTING: usize = 128;
+/// Elements the walkers descend into before the rest becomes plain text.
+const MAX_DEPTH: usize = 64;
+/// Quotes, lists and tables nested in one another in the output.
+const MAX_BLOCK_NESTING: usize = 16;
+/// Bytes of the style declarations kept from one element.
+const MAX_STYLE_LEN: usize = 256;
+/// Bytes in a link target or an image path.
+const MAX_HREF_LEN: usize = 2048;
+/// Bytes in all the link targets of a chapter, as each fragment has a copy.
+const MAX_HREF_TOTAL: usize = 16 * 1024 * 1024;
+/// Bytes in an image written into the markup as a `data:` address.
+const MAX_DATA_URI_LEN: usize = 16 * 1024 * 1024;
+/// Relative font sizes, however deeply they are nested.
+const MIN_SCALE: f32 = 0.5;
+const MAX_SCALE: f32 = 3.0;
+/// The largest list number HTML allows.
+const MAX_LIST_START: u64 = i32::MAX as u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Align {
@@ -56,8 +119,16 @@ impl SpanStyle {
             code: self.code || other.code,
             superscript: self.superscript || other.superscript,
             subscript: self.subscript || other.subscript,
-            scale: self.scale * other.scale,
+            scale: clamp_scale(self.scale * other.scale),
         }
+    }
+}
+
+fn clamp_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(MIN_SCALE, MAX_SCALE)
+    } else {
+        1.0
     }
 }
 
@@ -119,15 +190,422 @@ impl Block {
 
 /// Parse a chapter's XHTML into a block tree.
 pub fn parse_blocks(html: &str) -> Vec<Block> {
-    let html = expand_self_closing(html);
-    let dom = parse_document(RcDom::default(), Default::default())
-        .from_utf8()
-        .read_from(&mut html.as_bytes())
-        .unwrap_or_default();
+    parse_blocks_within(html, &LIMITS)
+}
+
+fn parse_blocks_within(html: &str, limits: &Limits) -> Vec<Block> {
+    let kept = &html[..html.floor_char_boundary(limits.input)];
+    let (document, parsed_whole) = parse_tree(&expand_self_closing(kept), limits);
+    let mut walker = Walker::new(limits);
     let mut out = Vec::new();
-    let state = StyleState::default();
-    walk_blocks(&dom.document, &state, &mut out);
+    walker.walk_blocks(&document, &StyleState::default(), &mut out);
+    if walker.cut || !parsed_whole || kept.len() < html.len() {
+        out.push(Block::Paragraph {
+            inlines: vec![Inline::Text {
+                text: CUT_SHORT.to_owned(),
+                style: SpanStyle::new(),
+                href: None,
+            }],
+            align: Align::default(),
+            first_indent_em: 0.0,
+        });
+    }
     out
+}
+
+/// Build the document tree, a piece at a time so that it can stop at a limit.
+/// Returns the tree and whether all of `html` went into it.
+fn parse_tree(html: &str, limits: &Limits) -> (Handle, bool) {
+    let started = Instant::now();
+    let tokenizer = Tokenizer::new(TokenFilter::new(limits.nodes), Default::default());
+    let input = BufferQueue::default();
+    let mut rest = html;
+    let mut whole = true;
+    while !rest.is_empty() {
+        if tokenizer.sink.full.get() || started.elapsed() >= limits.time {
+            whole = false;
+            break;
+        }
+        let (piece, after) = rest.split_at(rest.floor_char_boundary(PIECE_LEN));
+        rest = after;
+        input.push_back(StrTendril::from_slice(piece));
+        // The tokeniser pauses for scripts, which are never run.
+        while !matches!(tokenizer.feed(&input), TokenizerResult::Done) {}
+    }
+    tokenizer.end();
+    let filter = &tokenizer.sink;
+    (
+        filter.tree.sink.document.clone(),
+        whole && !filter.full.get(),
+    )
+}
+
+/// Sits between the tokeniser and the tree builder. It drops what the walkers
+/// never read, and tags that would nest too deeply, so that neither the tree
+/// nor the builder's own lists can grow out of proportion to the markup.
+struct TokenFilter {
+    tree: TreeBuilder<Handle, ChapterSink>,
+    max_nodes: usize,
+    /// Set once content has been dropped because the tree is full.
+    full: Cell<bool>,
+    /// Dropped start tags whose end tags have yet to come.
+    dropped: RefCell<Vec<LocalName>>,
+}
+
+impl TokenFilter {
+    fn new(max_nodes: usize) -> Self {
+        Self {
+            tree: TreeBuilder::new(ChapterSink::default(), Default::default()),
+            max_nodes,
+            full: Cell::new(false),
+            dropped: RefCell::default(),
+        }
+    }
+
+    /// Whether the tag may reach the tree builder.
+    fn admits(&self, tag: &Tag) -> bool {
+        let name = tag.name.as_ref();
+        let mut dropped = self.dropped.borrow_mut();
+        if tag.kind != StartTag {
+            let matches_dropped = dropped.last() == Some(&tag.name);
+            if matches_dropped {
+                dropped.pop();
+            }
+            return !matches_dropped;
+        }
+        let limit = if is_formatting(name) {
+            MAX_OPEN_FORMATTING
+        } else {
+            MAX_OPEN
+        };
+        if self.open_count() < limit {
+            dropped.clear();
+            return true;
+        }
+        // These cannot nest in themselves in HTML, but can in SVG and MathML.
+        let foreign = self
+            .tree
+            .adjusted_current_node_present_but_not_in_html_namespace();
+        if !foreign && (name == "p" || is_void(name) || is_raw_text(name)) {
+            return true;
+        }
+        dropped.push(tag.name.clone());
+        false
+    }
+
+    /// How many elements the tree builder is keeping track of: the open ones
+    /// and the formatting elements it may have to reopen.
+    fn open_count(&self) -> usize {
+        struct Counter(Cell<usize>);
+        impl Tracer for Counter {
+            type Handle = Handle;
+            fn trace_handle(&self, _node: &Handle) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let counter = Counter(Cell::new(0));
+        self.tree.trace_handles(&counter);
+        counter.0.get()
+    }
+}
+
+impl TokenSink for TokenFilter {
+    type Handle = Handle;
+
+    fn process_token(&self, token: Token, line: u64) -> TokenSinkResult<Handle> {
+        let token = match token {
+            EOFToken => EOFToken,
+            CommentToken(_) | ParseError(_) => return TokenSinkResult::Continue,
+            _ if self.tree.sink.nodes.get() >= self.max_nodes => {
+                self.full.set(true);
+                return TokenSinkResult::Continue;
+            }
+            TagToken(tag) if !self.admits(&tag) => {
+                if !is_block_boundary(&tag.name) {
+                    return TokenSinkResult::Continue;
+                }
+                // Keep the words on either side apart.
+                CharacterTokens(StrTendril::from_slice(" "))
+            }
+            TagToken(mut tag) => {
+                tag.attrs.retain_mut(tidy_attribute);
+                TagToken(tag)
+            }
+            token => token,
+        };
+        self.tree.process_token(token, line)
+    }
+
+    fn end(&self) {
+        self.tree.end();
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.tree
+            .adjusted_current_node_present_but_not_in_html_namespace()
+    }
+}
+
+/// Reduce an attribute to what the walkers read, or return false to drop it.
+/// The tree builder copies the attributes of every element it reopens.
+fn tidy_attribute(attribute: &mut Attribute) -> bool {
+    match attribute.name.local.as_ref() {
+        "style" => {
+            attribute.value = tidy_style(&attribute.value).into();
+            !attribute.value.is_empty()
+        }
+        "align" | "alt" | "href" | "recindex" | "src" | "start" | "xlink:href" => true,
+        _ => false,
+    }
+}
+
+/// Keep the declarations that affect the output, in lower case.
+fn tidy_style(style: &str) -> String {
+    let mut out = String::new();
+    for declaration in style.split(';') {
+        let Some((key, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        let is_used = [
+            "display",
+            "font-size",
+            "font-style",
+            "font-weight",
+            "text-align",
+            "text-decoration",
+            "text-indent",
+            "visibility",
+        ]
+        .iter()
+        .any(|used| key.eq_ignore_ascii_case(used));
+        if is_used && out.len() + key.len() + value.len() + 2 <= MAX_STYLE_LEN {
+            out.push_str(&key.to_ascii_lowercase());
+            out.push(':');
+            out.push_str(&value.to_ascii_lowercase());
+            out.push(';');
+        }
+    }
+    out
+}
+
+/// Elements the HTML parser reopens when they are left unclosed.
+fn is_formatting(tag: &str) -> bool {
+    matches!(
+        tag,
+        "a" | "b"
+            | "big"
+            | "code"
+            | "em"
+            | "font"
+            | "i"
+            | "nobr"
+            | "s"
+            | "small"
+            | "strike"
+            | "strong"
+            | "tt"
+            | "u"
+    )
+}
+
+/// Elements whose content is not markup. The tokeniser learns that from the
+/// tree builder, so their tags must always reach it.
+fn is_raw_text(tag: &str) -> bool {
+    matches!(
+        tag,
+        "iframe"
+            | "noembed"
+            | "noframes"
+            | "noscript"
+            | "plaintext"
+            | "script"
+            | "style"
+            | "textarea"
+            | "title"
+            | "xmp"
+    )
+}
+
+/// The document tree under construction, counting its nodes. Unlike `RcDom` it
+/// does not collect parse errors, and it looks for siblings from the end, where
+/// the tree builder works, so a long run of them stays quick.
+struct ChapterSink {
+    document: Handle,
+    nodes: Cell<usize>,
+}
+
+impl Default for ChapterSink {
+    fn default() -> Self {
+        Self {
+            document: Node::new(NodeData::Document),
+            nodes: Cell::new(0),
+        }
+    }
+}
+
+impl ChapterSink {
+    fn new_node(&self, data: NodeData) -> Handle {
+        self.nodes.set(self.nodes.get() + 1);
+        Node::new(data)
+    }
+
+    /// Insert `child` among the children of `parent`, joining adjacent text.
+    fn insert(&self, parent: &Handle, index: usize, child: NodeOrText<Handle>) {
+        let child = match child {
+            AppendNode(node) => node,
+            AppendText(text) => {
+                if let Some(before) = index.checked_sub(1)
+                    && let NodeData::Text { contents } = &parent.children.borrow()[before].data
+                {
+                    contents.borrow_mut().push_tendril(&text);
+                    return;
+                }
+                self.new_node(NodeData::Text {
+                    contents: RefCell::new(text),
+                })
+            }
+        };
+        child.parent.set(Some(Rc::downgrade(parent)));
+        parent.children.borrow_mut().insert(index, child);
+    }
+}
+
+/// The parent of a node and the node's place among its children.
+fn parent_and_index(node: &Handle) -> Option<(Handle, usize)> {
+    let weak = node.parent.take();
+    let parent = weak.as_ref().and_then(|weak| weak.upgrade());
+    node.parent.set(weak);
+    let parent = parent?;
+    let index = parent
+        .children
+        .borrow()
+        .iter()
+        .rposition(|child| Rc::ptr_eq(child, node))?;
+    Some((parent, index))
+}
+
+impl TreeSink for ChapterSink {
+    type Handle = Handle;
+    type Output = Self;
+    type ElemName<'a> = ExpandedName<'a>;
+
+    fn finish(self) -> Self {
+        self
+    }
+
+    fn parse_error(&self, _msg: Cow<'static, str>) {}
+
+    fn get_document(&self) -> Handle {
+        self.document.clone()
+    }
+
+    fn elem_name<'a>(&'a self, target: &'a Handle) -> ExpandedName<'a> {
+        match &target.data {
+            NodeData::Element { name, .. } => name.expanded(),
+            _ => unreachable!("the tree builder only names elements"),
+        }
+    }
+
+    fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> Handle {
+        self.new_node(NodeData::Element {
+            name,
+            attrs: RefCell::new(attrs),
+            template_contents: RefCell::new(
+                flags.template.then(|| self.new_node(NodeData::Document)),
+            ),
+            mathml_annotation_xml_integration_point: flags.mathml_annotation_xml_integration_point,
+        })
+    }
+
+    fn create_comment(&self, contents: StrTendril) -> Handle {
+        self.new_node(NodeData::Comment { contents })
+    }
+
+    fn create_pi(&self, target: StrTendril, contents: StrTendril) -> Handle {
+        self.new_node(NodeData::ProcessingInstruction { target, contents })
+    }
+
+    fn append(&self, parent: &Handle, child: NodeOrText<Handle>) {
+        let end = parent.children.borrow().len();
+        self.insert(parent, end, child);
+    }
+
+    fn append_before_sibling(&self, sibling: &Handle, child: NodeOrText<Handle>) {
+        if let AppendNode(node) = &child {
+            self.remove_from_parent(node);
+        }
+        if let Some((parent, index)) = parent_and_index(sibling) {
+            self.insert(&parent, index, child);
+        }
+    }
+
+    fn append_based_on_parent_node(
+        &self,
+        element: &Handle,
+        prev_element: &Handle,
+        child: NodeOrText<Handle>,
+    ) {
+        if parent_and_index(element).is_some() {
+            self.append_before_sibling(element, child);
+        } else {
+            self.append(prev_element, child);
+        }
+    }
+
+    fn append_doctype_to_document(&self, _: StrTendril, _: StrTendril, _: StrTendril) {}
+
+    fn get_template_contents(&self, target: &Handle) -> Handle {
+        match &target.data {
+            NodeData::Element {
+                template_contents, ..
+            } => template_contents.borrow().clone(),
+            _ => None,
+        }
+        .unwrap_or_else(|| target.clone())
+    }
+
+    fn same_node(&self, x: &Handle, y: &Handle) -> bool {
+        Rc::ptr_eq(x, y)
+    }
+
+    fn set_quirks_mode(&self, _mode: QuirksMode) {}
+
+    fn add_attrs_if_missing(&self, target: &Handle, new: Vec<Attribute>) {
+        if let NodeData::Element { attrs, .. } = &target.data {
+            let mut attrs = attrs.borrow_mut();
+            for attribute in new {
+                if !attrs.iter().any(|a| a.name == attribute.name) {
+                    attrs.push(attribute);
+                }
+            }
+        }
+    }
+
+    fn remove_from_parent(&self, target: &Handle) {
+        if let Some((parent, index)) = parent_and_index(target) {
+            parent.children.borrow_mut().remove(index);
+            target.parent.set(None);
+        }
+    }
+
+    fn reparent_children(&self, node: &Handle, new_parent: &Handle) {
+        let children = node.children.take();
+        for child in &children {
+            child.parent.set(Some(Rc::downgrade(new_parent)));
+        }
+        new_parent.children.borrow_mut().extend(children);
+    }
+
+    fn is_mathml_annotation_xml_integration_point(&self, target: &Handle) -> bool {
+        matches!(
+            target.data,
+            NodeData::Element {
+                mathml_annotation_xml_integration_point: true,
+                ..
+            }
+        )
+    }
 }
 
 /// Rewrite XHTML's `<x/>` as `<x></x>`, because the HTML parser ignores the
@@ -252,275 +730,468 @@ fn is_void(tag: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 struct StyleState {
     span: SpanStyle,
-    href: Option<String>,
+    href: Option<Rc<str>>,
     align: Option<Align>,
+    /// Elements walked into so far.
+    depth: usize,
+    /// Quotes, lists and tables around this point in the output.
+    nesting: usize,
 }
 
-fn walk_blocks(node: &Handle, state: &StyleState, out: &mut Vec<Block>) {
-    match &node.data {
-        NodeData::Element { name, attrs, .. } => {
-            let tag = name.local.as_ref();
-            let attrs = attrs.borrow();
-            if is_hidden(tag, &attrs) {
-                return;
-            }
-            let mut state = state.clone();
-            apply_block_attrs(&attrs, &mut state);
+/// Turns the document tree into blocks, keeping count of what it produces.
+struct Walker<'a> {
+    limits: &'a Limits,
+    blocks: usize,
+    inlines: usize,
+    href_bytes: usize,
+    /// Set once content has been dropped because of a limit.
+    cut: bool,
+}
 
-            match tag {
-                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                    let level = tag[1..].parse().unwrap_or(6);
-                    let mut inlines = Vec::new();
-                    for child in node.children.borrow().iter() {
-                        walk_inlines(child, &state, &mut inlines);
-                    }
-                    clean_inlines(&mut inlines);
-                    out.push(Block::Heading {
-                        level,
-                        inlines,
-                        align: state.align.unwrap_or_default(),
-                    });
-                }
-                "p" => {
-                    let mut inlines = Vec::new();
-                    for child in node.children.borrow().iter() {
-                        walk_inlines(child, &state, &mut inlines);
-                    }
-                    clean_inlines(&mut inlines);
-                    out.push(Block::Paragraph {
-                        inlines,
-                        align: state.align.unwrap_or_default(),
-                        first_indent_em: indent_attr(&attrs),
-                    });
-                }
-                "ul" | "ol" => {
-                    let ordered = tag == "ol";
-                    let start = attrs
-                        .iter()
-                        .find(|a| a.name.local == local_name!("start"))
-                        .and_then(|a| a.value.parse().ok())
-                        .unwrap_or(1);
-                    let mut items: Vec<Vec<Block>> = Vec::new();
-                    let is_item = |node: &Handle| element_tag(node).as_deref() == Some("li");
-                    let children = node.children.borrow();
-                    for group in children.chunk_by(|a, b| !is_item(a) && !is_item(b)) {
-                        if is_item(&group[0]) {
-                            let mut item = Vec::new();
-                            let inner = group[0].children.borrow();
-                            walk_container(&inner, &state, Align::Left, &mut item);
-                            items.push(item);
-                        } else {
-                            // Not valid in a list, but common: keep it with the
-                            // item before it.
-                            let mut stray = Vec::new();
-                            walk_container(group, &state, Align::Left, &mut stray);
-                            match items.last_mut() {
-                                Some(item) => item.append(&mut stray),
-                                None if !stray.is_empty() => items.push(stray),
-                                None => {}
-                            }
-                        }
-                    }
-                    out.push(Block::List {
-                        ordered,
-                        start,
-                        items,
-                    });
-                }
-                "blockquote" => {
-                    let mut inner = Vec::new();
-                    let align = state.align.unwrap_or_default();
-                    walk_container(&node.children.borrow(), &state, align, &mut inner);
-                    out.push(Block::Quote(inner));
-                }
-                "pre" => {
-                    let mut text = String::new();
-                    collect_text(node, &mut text);
-                    out.push(Block::Pre(text));
-                }
-                "hr" => out.push(Block::Rule),
-                "table" => {
-                    for child in node.children.borrow().iter() {
-                        if element_tag(child).as_deref() == Some("caption") {
-                            walk_blocks(child, &state, out);
-                        }
-                    }
-                    let mut rows = Vec::new();
-                    collect_table_rows(node, &state, &mut rows);
-                    if !rows.is_empty() {
-                        out.push(Block::Table(rows));
-                    }
-                }
-                _ => {
-                    let align = state.align.unwrap_or_default();
-                    walk_container(&node.children.borrow(), &state, align, out);
-                }
-            }
-        }
-        _ => {
-            for child in node.children.borrow().iter() {
-                walk_blocks(child, state, out);
-            }
+impl<'a> Walker<'a> {
+    fn new(limits: &'a Limits) -> Self {
+        Self {
+            limits,
+            blocks: 0,
+            inlines: 0,
+            href_bytes: 0,
+            cut: false,
         }
     }
-}
 
-/// Convert the children of a block container: each run of inline content
-/// becomes one paragraph, and block-level children are handled as blocks.
-fn walk_container(children: &[Handle], state: &StyleState, align: Align, out: &mut Vec<Block>) {
-    let mut run = Vec::new();
-    walk_flow(children, state, align, &mut run, out);
-    flush_run(&mut run, align, out);
-}
+    /// Count one more block, or return false if the chapter has enough. A block
+    /// is counted before its content, so that a container is never lost.
+    fn take_block(&mut self) -> bool {
+        if self.blocks >= self.limits.blocks {
+            self.cut = true;
+            return false;
+        }
+        self.blocks += 1;
+        true
+    }
 
-/// Gather inline content into `run`, looking through inline elements so that a
-/// block nested in one (`<a><div>`, `<font><p>`) still ends the run.
-fn walk_flow(
-    children: &[Handle],
-    state: &StyleState,
-    align: Align,
-    run: &mut Vec<Inline>,
-    out: &mut Vec<Block>,
-) {
-    for child in children {
-        match &child.data {
+    fn push_inline(&mut self, inline: Inline, out: &mut Vec<Inline>) {
+        if self.inlines >= self.limits.inlines {
+            self.cut = true;
+            return;
+        }
+        self.inlines += 1;
+        out.push(inline);
+    }
+
+    fn push_text(&mut self, text: &str, state: &StyleState, out: &mut Vec<Inline>) {
+        if text.is_empty() {
+            return;
+        }
+        let href = state.href.as_deref().filter(|href| {
+            self.href_bytes += href.len();
+            self.href_bytes <= MAX_HREF_TOTAL
+        });
+        let inline = Inline::Text {
+            text: text.to_owned(),
+            style: state.span,
+            href: href.map(str::to_owned),
+        };
+        self.push_inline(inline, out);
+    }
+
+    fn walk_blocks(&mut self, node: &Handle, state: &StyleState, out: &mut Vec<Block>) {
+        if self.cut {
+            return;
+        }
+        match &node.data {
             NodeData::Element { name, attrs, .. } => {
                 let tag = name.local.as_ref();
-                if is_block_level(tag) {
-                    flush_run(run, align, out);
-                    walk_blocks(child, state, out);
-                } else if matches!(tag, "br" | "img" | "svg") {
-                    walk_inlines(child, state, run);
-                } else if let Some(state) = inline_state(tag, &attrs.borrow(), state) {
-                    walk_flow(&child.children.borrow(), &state, align, run, out);
+                let attrs = attrs.borrow();
+                if is_hidden(tag, &attrs) {
+                    return;
                 }
-            }
-            _ => walk_inlines(child, state, run),
-        }
-    }
-}
+                let mut state = state.clone();
+                apply_block_attrs(&attrs, &mut state);
+                state.depth += 1;
 
-/// Turn the gathered run into a paragraph. An image that is not surrounded by
-/// text becomes a block of its own, because only block images are drawn as
-/// pictures.
-fn flush_run(run: &mut Vec<Inline>, align: Align, out: &mut Vec<Block>) {
-    clean_inlines(run);
-    let is_text = |inline: Option<&Inline>| matches!(inline, Some(Inline::Text { .. }));
-    let standalone: Vec<bool> = (0..run.len())
-        .map(|i| {
-            matches!(run[i], Inline::Image { .. })
-                && !(i > 0 && is_text(run.get(i - 1)) && is_text(run.get(i + 1)))
-        })
-        .collect();
-    let mut line = Vec::new();
-    for (inline, standalone) in run.drain(..).zip(standalone) {
-        match inline {
-            Inline::Image { src, alt } if standalone => {
-                push_paragraph(&mut line, align, out);
-                out.push(Block::Image { src, alt });
-            }
-            inline => line.push(inline),
-        }
-    }
-    push_paragraph(&mut line, align, out);
-}
-
-/// Push `line` as a paragraph without its outer line breaks, unless it is blank.
-fn push_paragraph(line: &mut Vec<Inline>, align: Align, out: &mut Vec<Block>) {
-    while matches!(line.last(), Some(Inline::Break)) {
-        line.pop();
-    }
-    let breaks = line
-        .iter()
-        .take_while(|i| matches!(i, Inline::Break))
-        .count();
-    line.drain(..breaks);
-    if let Some(Inline::Text { text, .. }) = line.first_mut()
-        && text.starts_with(' ')
-    {
-        text.remove(0);
-    }
-    let blank = line.iter().all(|i| match i {
-        Inline::Text { text, .. } => text.trim().is_empty(),
-        Inline::Break => true,
-        Inline::Image { .. } => false,
-    });
-    let inlines = std::mem::take(line);
-    if !blank {
-        out.push(Block::Paragraph {
-            inlines,
-            align,
-            first_indent_em: 0.0,
-        });
-    }
-}
-
-fn walk_inlines(node: &Handle, state: &StyleState, out: &mut Vec<Inline>) {
-    match &node.data {
-        NodeData::Text { contents } => {
-            let text = contents.borrow().to_string();
-            if !text.is_empty() {
-                out.push(Inline::Text {
-                    text,
-                    style: state.span,
-                    href: state.href.clone(),
-                });
-            }
-        }
-        NodeData::Element { name, attrs, .. } => {
-            let tag = name.local.as_ref();
-            let attrs = attrs.borrow();
-            let Some(state) = inline_state(tag, &attrs, state) else {
-                return;
-            };
-
-            match tag {
-                "br" => out.push(Inline::Break),
-                "img" => {
-                    if let Some(src) = image_src(&attrs) {
-                        let alt = attr(&attrs, "alt").unwrap_or_default();
-                        out.push(Inline::Image { src, alt });
-                    }
+                let can_nest = state.nesting < MAX_BLOCK_NESTING;
+                if state.depth > MAX_DEPTH || tag == "table" && !can_nest {
+                    let align = state.align.unwrap_or_default();
+                    let mut run = Vec::new();
+                    self.flatten(node, &state, align, &mut run, Some(out));
+                    self.flush_run(&mut run, align, out);
+                    return;
                 }
-                "svg" => {
-                    if let Some(src) = find_svg_image(node) {
-                        out.push(Inline::Image {
-                            src,
-                            alt: String::new(),
+
+                match tag {
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        if !self.take_block() {
+                            return;
+                        }
+                        let level = tag[1..].parse().unwrap_or(6);
+                        let mut inlines = Vec::new();
+                        for child in node.children.borrow().iter() {
+                            self.walk_inlines(child, &state, &mut inlines);
+                        }
+                        clean_inlines(&mut inlines);
+                        out.push(Block::Heading {
+                            level,
+                            inlines,
+                            align: state.align.unwrap_or_default(),
                         });
                     }
+                    "p" => {
+                        if !self.take_block() {
+                            return;
+                        }
+                        let mut inlines = Vec::new();
+                        for child in node.children.borrow().iter() {
+                            self.walk_inlines(child, &state, &mut inlines);
+                        }
+                        clean_inlines(&mut inlines);
+                        out.push(Block::Paragraph {
+                            inlines,
+                            align: state.align.unwrap_or_default(),
+                            first_indent_em: indent_attr(&attrs),
+                        });
+                    }
+                    "ul" | "ol" if can_nest => {
+                        if !self.take_block() {
+                            return;
+                        }
+                        state.nesting += 1;
+                        let ordered = tag == "ol";
+                        let start = attrs
+                            .iter()
+                            .find(|a| a.name.local == local_name!("start"))
+                            .and_then(|a| a.value.parse().ok())
+                            .unwrap_or(1)
+                            .min(MAX_LIST_START);
+                        let mut items: Vec<Vec<Block>> = Vec::new();
+                        let is_item = |node: &Handle| element_tag(node).as_deref() == Some("li");
+                        let children = node.children.borrow();
+                        for group in children.chunk_by(|a, b| !is_item(a) && !is_item(b)) {
+                            if self.cut {
+                                break;
+                            }
+                            if is_item(&group[0]) {
+                                if !self.take_block() {
+                                    break;
+                                }
+                                let mut item = Vec::new();
+                                let inner = group[0].children.borrow();
+                                self.walk_container(&inner, &state, Align::Left, &mut item);
+                                items.push(item);
+                            } else {
+                                // Not valid in a list, but common: keep it with the
+                                // item before it.
+                                let mut stray = Vec::new();
+                                self.walk_container(group, &state, Align::Left, &mut stray);
+                                match items.last_mut() {
+                                    Some(item) => item.append(&mut stray),
+                                    None if !stray.is_empty() => items.push(stray),
+                                    None => {}
+                                }
+                            }
+                        }
+                        out.push(Block::List {
+                            ordered,
+                            start,
+                            items,
+                        });
+                    }
+                    "blockquote" if can_nest => {
+                        if !self.take_block() {
+                            return;
+                        }
+                        state.nesting += 1;
+                        let mut inner = Vec::new();
+                        let align = state.align.unwrap_or_default();
+                        self.walk_container(&node.children.borrow(), &state, align, &mut inner);
+                        out.push(Block::Quote(inner));
+                    }
+                    "pre" => {
+                        if !self.take_block() {
+                            return;
+                        }
+                        let mut text = String::new();
+                        collect_text(node, &mut text);
+                        out.push(Block::Pre(text));
+                    }
+                    "hr" => {
+                        if self.take_block() {
+                            out.push(Block::Rule);
+                        }
+                    }
+                    "table" => {
+                        for child in node.children.borrow().iter() {
+                            if element_tag(child).as_deref() == Some("caption") {
+                                self.walk_blocks(child, &state, out);
+                            }
+                        }
+                        if !self.take_block() {
+                            return;
+                        }
+                        state.nesting += 1;
+                        let rows = self.collect_table_rows(node, &state);
+                        if !rows.is_empty() {
+                            out.push(Block::Table(rows));
+                        }
+                    }
+                    _ => {
+                        let align = state.align.unwrap_or_default();
+                        self.walk_container(&node.children.borrow(), &state, align, out);
+                    }
                 }
-                _ => recurse_inlines(node, &state, out),
+            }
+            _ => {
+                for child in node.children.borrow().iter() {
+                    self.walk_blocks(child, state, out);
+                }
             }
         }
-        _ => recurse_inlines(node, state, out),
     }
-}
 
-fn recurse_inlines(node: &Handle, state: &StyleState, out: &mut Vec<Inline>) {
-    for child in node.children.borrow().iter() {
-        walk_inlines(child, state, out);
+    /// Convert the children of a block container: each run of inline content
+    /// becomes one paragraph, and block-level children are handled as blocks.
+    fn walk_container(
+        &mut self,
+        children: &[Handle],
+        state: &StyleState,
+        align: Align,
+        out: &mut Vec<Block>,
+    ) {
+        let mut run = Vec::new();
+        self.walk_flow(children, state, align, &mut run, out);
+        self.flush_run(&mut run, align, out);
+    }
+
+    /// Gather inline content into `run`, looking through inline elements so that a
+    /// block nested in one (`<a><div>`, `<font><p>`) still ends the run.
+    fn walk_flow(
+        &mut self,
+        children: &[Handle],
+        state: &StyleState,
+        align: Align,
+        run: &mut Vec<Inline>,
+        out: &mut Vec<Block>,
+    ) {
+        for child in children {
+            if self.cut {
+                return;
+            }
+            match &child.data {
+                NodeData::Element { name, attrs, .. } => {
+                    let tag = name.local.as_ref();
+                    if is_block_level(tag) {
+                        self.flush_run(run, align, out);
+                        self.walk_blocks(child, state, out);
+                    } else if matches!(tag, "br" | "img" | "svg") {
+                        self.walk_inlines(child, state, run);
+                    } else if state.depth >= MAX_DEPTH {
+                        self.flatten(child, state, align, run, Some(out));
+                    } else if let Some(state) = inline_state(tag, &attrs.borrow(), state) {
+                        self.walk_flow(&child.children.borrow(), &state, align, run, out);
+                    }
+                }
+                _ => self.walk_inlines(child, state, run),
+            }
+        }
+    }
+
+    /// Turn the gathered run into a paragraph. An image that is not surrounded by
+    /// text becomes a block of its own, because only block images are drawn as
+    /// pictures.
+    fn flush_run(&mut self, run: &mut Vec<Inline>, align: Align, out: &mut Vec<Block>) {
+        clean_inlines(run);
+        let is_text = |inline: Option<&Inline>| matches!(inline, Some(Inline::Text { .. }));
+        let standalone: Vec<bool> = (0..run.len())
+            .map(|i| {
+                matches!(run[i], Inline::Image { .. })
+                    && !(i > 0 && is_text(run.get(i - 1)) && is_text(run.get(i + 1)))
+            })
+            .collect();
+        let mut line = Vec::new();
+        for (inline, standalone) in run.drain(..).zip(standalone) {
+            match inline {
+                Inline::Image { src, alt } if standalone => {
+                    self.push_paragraph(&mut line, align, out);
+                    if self.take_block() {
+                        out.push(Block::Image { src, alt });
+                    }
+                }
+                inline => line.push(inline),
+            }
+        }
+        self.push_paragraph(&mut line, align, out);
+    }
+
+    /// Push `line` as a paragraph without its outer line breaks, unless it is blank.
+    fn push_paragraph(&mut self, line: &mut Vec<Inline>, align: Align, out: &mut Vec<Block>) {
+        while matches!(line.last(), Some(Inline::Break)) {
+            line.pop();
+        }
+        let breaks = line
+            .iter()
+            .take_while(|i| matches!(i, Inline::Break))
+            .count();
+        line.drain(..breaks);
+        if let Some(Inline::Text { text, .. }) = line.first_mut()
+            && text.starts_with(' ')
+        {
+            text.remove(0);
+        }
+        let blank = line.iter().all(|i| match i {
+            Inline::Text { text, .. } => text.trim().is_empty(),
+            Inline::Break => true,
+            Inline::Image { .. } => false,
+        });
+        let inlines = std::mem::take(line);
+        if !blank && self.take_block() {
+            out.push(Block::Paragraph {
+                inlines,
+                align,
+                first_indent_em: 0.0,
+            });
+        }
+    }
+
+    fn walk_inlines(&mut self, node: &Handle, state: &StyleState, out: &mut Vec<Inline>) {
+        if self.cut {
+            return;
+        }
+        match &node.data {
+            NodeData::Text { contents } => self.push_text(&contents.borrow(), state, out),
+            NodeData::Element { name, attrs, .. } => {
+                let tag = name.local.as_ref();
+                let attrs = attrs.borrow();
+                let Some(state) = inline_state(tag, &attrs, state) else {
+                    return;
+                };
+
+                match tag {
+                    "br" => self.push_inline(Inline::Break, out),
+                    "img" => {
+                        if let Some(src) = image_src(&attrs) {
+                            let alt = attr(&attrs, "alt").unwrap_or_default().to_owned();
+                            self.push_inline(Inline::Image { src, alt }, out);
+                        }
+                    }
+                    "svg" => {
+                        if let Some(src) = find_svg_image(node) {
+                            let alt = String::new();
+                            self.push_inline(Inline::Image { src, alt }, out);
+                        }
+                    }
+                    _ if state.depth > MAX_DEPTH => {
+                        self.flatten(node, &state, Align::default(), out, None);
+                    }
+                    _ => {
+                        for child in node.children.borrow().iter() {
+                            self.walk_inlines(child, &state, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Gather the content of an element that is nested too deeply to walk: its
+    /// text and images, without further styling. Blocks in it end the run if there
+    /// is an `out` to put paragraphs in, and otherwise only separate words.
+    fn flatten(
+        &mut self,
+        node: &Handle,
+        state: &StyleState,
+        align: Align,
+        run: &mut Vec<Inline>,
+        mut out: Option<&mut Vec<Block>>,
+    ) {
+        // `None` marks the end of a block.
+        let mut pending = vec![Some(node.clone())];
+        while let Some(next) = pending.pop() {
+            if self.cut {
+                return;
+            }
+            let mut is_boundary = next.is_none();
+            if let Some(node) = next {
+                match &node.data {
+                    NodeData::Element { name, attrs, .. } => {
+                        let tag = name.local.as_ref();
+                        if matches!(tag, "br" | "img" | "svg") {
+                            self.walk_inlines(&node, state, run);
+                        } else if !is_hidden(tag, &attrs.borrow()) {
+                            is_boundary = is_block_boundary(tag);
+                            if is_boundary {
+                                pending.push(None);
+                            }
+                            pending.extend(node.children.borrow().iter().rev().cloned().map(Some));
+                        }
+                    }
+                    _ => self.walk_inlines(&node, state, run),
+                }
+            }
+            if is_boundary {
+                match &mut out {
+                    Some(out) => self.flush_run(run, align, out),
+                    None => self.push_text(" ", state, run),
+                }
+            }
+        }
+    }
+
+    fn collect_table_rows(&mut self, table: &Handle, state: &StyleState) -> Vec<Vec<Vec<Block>>> {
+        let mut rows = Vec::new();
+        let mut pending = vec![table.clone()];
+        while let Some(node) = pending.pop() {
+            if self.cut {
+                break;
+            }
+            if element_tag(&node).as_deref() != Some("tr") {
+                let children = node.children.borrow();
+                let is_part = |node: &&Handle| {
+                    matches!(
+                        element_tag(node).as_deref(),
+                        Some("tr" | "thead" | "tbody" | "tfoot")
+                    )
+                };
+                pending.extend(children.iter().rev().filter(is_part).cloned());
+                continue;
+            }
+            let mut cells = Vec::new();
+            for cell in node.children.borrow().iter() {
+                if !matches!(element_tag(cell).as_deref(), Some("td" | "th")) {
+                    continue;
+                }
+                if !self.take_block() {
+                    break;
+                }
+                let mut blocks = Vec::new();
+                self.walk_container(&cell.children.borrow(), state, Align::Left, &mut blocks);
+                cells.push(blocks);
+            }
+            if !cells.is_empty() {
+                rows.push(cells);
+            }
+        }
+        rows
     }
 }
 
 /// The style inside an inline element, or `None` if its content is not shown.
-fn inline_state(
-    tag: &str,
-    attrs: &[markup5ever::Attribute],
-    state: &StyleState,
-) -> Option<StyleState> {
+fn inline_state(tag: &str, attrs: &[Attribute], state: &StyleState) -> Option<StyleState> {
     if is_hidden(tag, attrs) {
         return None;
     }
     let mut state = state.clone();
+    state.depth += 1;
     apply_inline_tag(tag, &mut state);
     apply_style_attr(attrs, &mut state);
     if tag == "a"
         && let Some(href) = attr(attrs, "href")
     {
         let href = href.trim();
-        if !href.is_empty() && !href.starts_with('#') {
-            state.href = Some(href.to_owned());
+        if href.len() > MAX_HREF_LEN {
+            state.href = None;
+        } else if !href.is_empty() && !href.starts_with('#') {
+            state.href = Some(href.into());
         }
     }
     Some(state)
@@ -543,21 +1214,18 @@ fn apply_inline_tag(tag: &str, state: &mut StyleState) {
     state.span = state.span.merged(&extra);
 }
 
-fn apply_block_attrs(attrs: &[markup5ever::Attribute], state: &mut StyleState) {
-    if let Some(align) = attr(attrs, "align").as_deref().and_then(parse_align) {
+fn apply_block_attrs(attrs: &[Attribute], state: &mut StyleState) {
+    if let Some(align) = attr(attrs, "align").and_then(parse_align) {
         state.align = Some(align);
     }
     apply_style_attr(attrs, state);
 }
 
-fn apply_style_attr(attrs: &[markup5ever::Attribute], state: &mut StyleState) {
+fn apply_style_attr(attrs: &[Attribute], state: &mut StyleState) {
     for (key, value) in style_attr(attrs) {
-        match key.as_str() {
+        match key {
             "font-weight" => {
-                if matches!(
-                    value.as_str(),
-                    "bold" | "bolder" | "600" | "700" | "800" | "900"
-                ) {
+                if matches!(value, "bold" | "bolder" | "600" | "700" | "800" | "900") {
                     state.span.bold = true;
                 }
             }
@@ -575,13 +1243,13 @@ fn apply_style_attr(attrs: &[markup5ever::Attribute], state: &mut StyleState) {
                 }
             }
             "text-align" => {
-                if let Some(align) = parse_align(&value) {
+                if let Some(align) = parse_align(value) {
                     state.align = Some(align);
                 }
             }
             "font-size" => {
-                if let Some(scale) = parse_font_size_keyword(&value) {
-                    state.span.scale *= scale;
+                if let Some(scale) = parse_font_size_keyword(value) {
+                    state.span.scale = clamp_scale(state.span.scale * scale);
                 }
             }
             _ => {}
@@ -614,10 +1282,9 @@ fn parse_align(value: &str) -> Option<Align> {
     })
 }
 
-fn indent_attr(attrs: &[markup5ever::Attribute]) -> f32 {
+fn indent_attr(attrs: &[Attribute]) -> f32 {
     style_attr(attrs)
-        .iter()
-        .find(|(k, _)| k == "text-indent")
+        .find(|(k, _)| *k == "text-indent")
         .and_then(|(_, v)| parse_indent_em(v))
         .unwrap_or(0.0)
 }
@@ -635,98 +1302,72 @@ fn parse_indent_em(value: &str) -> Option<f32> {
     em.is_finite().then(|| em.clamp(0.0, 4.0))
 }
 
-fn style_attr(attrs: &[markup5ever::Attribute]) -> Vec<(String, String)> {
-    let Some(raw) = attr(attrs, "style") else {
-        return Vec::new();
-    };
-    raw.split(';')
-        .filter_map(|pair| {
-            let (k, v) = pair.split_once(':')?;
-            Some((k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()))
-        })
-        .collect()
+/// The declarations of a `style` attribute, as left by `tidy_style`.
+fn style_attr(attrs: &[Attribute]) -> impl Iterator<Item = (&str, &str)> {
+    attr(attrs, "style")
+        .unwrap_or_default()
+        .split(';')
+        .filter_map(|pair| pair.split_once(':'))
 }
 
-fn attr(attrs: &[markup5ever::Attribute], name: &str) -> Option<String> {
+fn attr<'a>(attrs: &'a [Attribute], name: &str) -> Option<&'a str> {
     attrs
         .iter()
         .find(|a| a.name.local.as_ref() == name)
-        .map(|a| a.value.to_string())
+        .map(|a| a.value.as_ref())
 }
 
-fn image_src(attrs: &[markup5ever::Attribute]) -> Option<String> {
-    attr(attrs, "src")
+fn image_src(attrs: &[Attribute]) -> Option<String> {
+    let src = attr(attrs, "src")
         .or_else(|| attr(attrs, "href"))
-        .or_else(|| attr(attrs, "xlink:href"))
-        .or_else(|| {
-            attr(attrs, "recindex").and_then(|i| {
-                i.trim()
-                    .parse::<u32>()
-                    .ok()
-                    .map(|n| format!("recindex:{n:06}"))
-            })
-        })
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .or_else(|| attr(attrs, "xlink:href"));
+    match src {
+        Some(src) => checked_src(src),
+        None => {
+            let index = attr(attrs, "recindex")?.trim().parse::<u32>().ok()?;
+            Some(format!("recindex:{index:06}"))
+        }
+    }
 }
 
-fn find_svg_image(node: &Handle) -> Option<String> {
-    for child in node.children.borrow().iter() {
-        if let NodeData::Element { name, attrs, .. } = &child.data {
-            if name.local.as_ref() == "image" {
-                let attrs = attrs.borrow();
-                if let Some(src) = attr(&attrs, "href").or_else(|| attr(&attrs, "xlink:href")) {
-                    return Some(src);
-                }
-            }
-            if let Some(src) = find_svg_image(child) {
+/// An image source, unless it is empty or longer than any real one.
+fn checked_src(src: &str) -> Option<String> {
+    let src = src.trim();
+    let is_data = src
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"));
+    let limit = if is_data {
+        MAX_DATA_URI_LEN
+    } else {
+        MAX_HREF_LEN
+    };
+    (!src.is_empty() && src.len() <= limit).then(|| src.to_owned())
+}
+
+fn find_svg_image(svg: &Handle) -> Option<String> {
+    let mut pending = vec![svg.clone()];
+    while let Some(node) = pending.pop() {
+        if let NodeData::Element { name, attrs, .. } = &node.data
+            && name.local.as_ref() == "image"
+        {
+            let attrs = attrs.borrow();
+            let src = attr(&attrs, "href").or_else(|| attr(&attrs, "xlink:href"));
+            if let Some(src) = src.and_then(checked_src) {
                 return Some(src);
             }
-        } else if let Some(src) = find_svg_image(child) {
-            return Some(src);
         }
+        pending.extend(node.children.borrow().iter().rev().cloned());
     }
     None
 }
 
-fn collect_table_rows(node: &Handle, state: &StyleState, rows: &mut Vec<Vec<Vec<Block>>>) {
-    for child in node.children.borrow().iter() {
-        match element_tag(child).as_deref() {
-            Some("tr") => {
-                let mut cells = Vec::new();
-                for cell in child.children.borrow().iter() {
-                    let tag = element_tag(cell).unwrap_or_default();
-                    if tag == "td" || tag == "th" {
-                        let mut blocks = Vec::new();
-                        walk_container(&cell.children.borrow(), state, Align::Left, &mut blocks);
-                        cells.push(blocks);
-                    }
-                }
-                if !cells.is_empty() {
-                    rows.push(cells);
-                }
-            }
-            Some("thead") | Some("tbody") | Some("tfoot") => {
-                collect_table_rows(child, state, rows);
-            }
-            _ => {}
-        }
-    }
-}
-
 fn collect_text(node: &Handle, out: &mut String) {
-    match &node.data {
-        NodeData::Text { contents } => out.push_str(&contents.borrow()),
-        NodeData::Element { name, .. } if name.local == local_name!("br") => out.push('\n'),
-        NodeData::Element { .. } => {
-            for child in node.children.borrow().iter() {
-                collect_text(child, out);
-            }
-        }
-        _ => {
-            for child in node.children.borrow().iter() {
-                collect_text(child, out);
-            }
+    let mut pending = vec![node.clone()];
+    while let Some(node) = pending.pop() {
+        match &node.data {
+            NodeData::Text { contents } => out.push_str(&contents.borrow()),
+            NodeData::Element { name, .. } if name.local == local_name!("br") => out.push('\n'),
+            _ => pending.extend(node.children.borrow().iter().rev().cloned()),
         }
     }
 }
@@ -738,10 +1379,9 @@ fn element_tag(node: &Handle) -> Option<String> {
     }
 }
 
-fn is_hidden(tag: &str, attrs: &[markup5ever::Attribute]) -> bool {
+fn is_hidden(tag: &str, attrs: &[Attribute]) -> bool {
     is_skipped(tag)
         || style_attr(attrs)
-            .iter()
             .any(|(k, v)| k == "display" && v == "none" || k == "visibility" && v == "hidden")
 }
 
@@ -750,6 +1390,11 @@ fn is_skipped(tag: &str) -> bool {
         tag,
         "script" | "style" | "head" | "title" | "meta" | "link" | "noscript" | "template"
     )
+}
+
+/// Whether text on either side of the tag belongs to separate paragraphs.
+fn is_block_boundary(tag: &str) -> bool {
+    is_block_level(tag) || matches!(tag, "caption" | "td" | "th" | "tr")
 }
 
 fn is_block_level(tag: &str) -> bool {
@@ -1226,5 +1871,343 @@ mod tests {
         ] {
             assert_eq!(indent_of(style), expected, "{style}");
         }
+    }
+
+    /// Run a test on a stack far smaller than the interface thread's.
+    fn on_a_small_stack(test: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(test)
+            .expect("thread starts")
+            .join()
+            .expect("test passes");
+    }
+
+    /// Visit every block, however deep, and return the deepest nesting. Only
+    /// used on output that is meant to be shallow.
+    fn visit(blocks: &[Block], see: &mut impl FnMut(&Block)) -> usize {
+        let mut deepest = 0;
+        for block in blocks {
+            see(block);
+            let nested: Vec<&Vec<Block>> = match block {
+                Block::Quote(inner) => vec![inner],
+                Block::List { items, .. } => items.iter().collect(),
+                Block::Table(rows) => rows.iter().flatten().collect(),
+                _ => continue,
+            };
+            for inner in nested {
+                deepest = deepest.max(1 + visit(inner, see));
+            }
+        }
+        deepest
+    }
+
+    fn all_inlines(blocks: &[Block]) -> Vec<Inline> {
+        let mut all = Vec::new();
+        visit(blocks, &mut |block| {
+            if let Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. } = block {
+                all.extend(inlines.iter().cloned());
+            }
+        });
+        all
+    }
+
+    fn all_text(blocks: &[Block]) -> String {
+        let mut text = String::new();
+        visit(blocks, &mut |block| match block {
+            Block::Paragraph { .. } | Block::Heading { .. } => {
+                text.push_str(&text_of(block));
+                text.push('\n');
+            }
+            Block::Pre(pre) => text.push_str(pre),
+            _ => {}
+        });
+        text
+    }
+
+    fn is_cut_short(blocks: &[Block]) -> bool {
+        matches!(blocks.last(), Some(last @ Block::Paragraph { .. }) if text_of(last) == CUT_SHORT)
+    }
+
+    /// Limits without the time limit, so that slow machines get the same result.
+    fn untimed() -> Limits {
+        Limits {
+            time: Duration::MAX,
+            ..LIMITS
+        }
+    }
+
+    #[test]
+    fn deep_nesting_is_flattened_without_losing_text() {
+        on_a_small_stack(|| {
+            for (open, close) in [
+                ("<div>", "</div>"),
+                ("<span>", "</span>"),
+                ("<b>", "</b>"),
+                ("<blockquote>", "</blockquote>"),
+                ("<ul><li>", "</li></ul>"),
+                ("<ul>", "</ul>"),
+                ("<table><tr><td>", "</td></tr></table>"),
+                ("<pre>", "</pre>"),
+                ("<svg>", "</svg>"),
+                ("<object>", "</object>"),
+                ("<template>", "</template>"),
+            ] {
+                for depth in [70, 1_000, 100_000] {
+                    let html = format!(
+                        "<p>before</p>{}middle{}<p>after</p>",
+                        open.repeat(depth),
+                        close.repeat(depth)
+                    );
+                    let blocks = parse_blocks_within(&html, &untimed());
+                    let text = all_text(&blocks);
+                    assert!(text.contains("before"), "{open} {depth}");
+                    if !matches!(open, "<svg>" | "<template>") {
+                        assert!(text.contains("middle"), "{open} {depth}");
+                    }
+                    assert!(text.contains("after"), "{open} {depth}");
+                    assert!(!is_cut_short(&blocks), "{open} {depth}");
+                    assert!(visit(&blocks, &mut |_| {}) <= MAX_BLOCK_NESTING);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn unclosed_nesting_keeps_later_paragraphs_apart() {
+        on_a_small_stack(|| {
+            for depth in [100, 1_000] {
+                let html = format!("{}<p>one</p><p>two</p>", "<blockquote>".repeat(depth));
+                let blocks = parse_blocks(&html);
+                assert_eq!(all_text(&blocks), "one\ntwo\n", "{depth}");
+            }
+            let html = format!(
+                "{}<div>one</div>two<table><tr><td>three</td><td>four</td></tr></table>",
+                "<div>".repeat(1_000)
+            );
+            let text = all_text(&parse_blocks(&html));
+            let words: Vec<&str> = text.split_whitespace().collect();
+            assert_eq!(words, ["one", "two", "three", "four"]);
+        });
+    }
+
+    #[test]
+    fn flattened_content_keeps_images_and_hides_scripts() {
+        let html = format!(
+            "{}<p>a</p><script>evil()</script><i style=\"display:none\">no</i><img src=\"x.png\"/>b",
+            "<div>".repeat(100)
+        );
+        let blocks = parse_blocks(&html);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(text_of(&blocks[0]), "a");
+        assert!(matches!(&blocks[1], Block::Image { src, .. } if src == "x.png"));
+        assert_eq!(text_of(&blocks[2]), "b");
+    }
+
+    #[test]
+    fn reopened_formatting_stops_at_the_node_limit() {
+        // Inside a paragraph, so that each later one has to reopen them all.
+        let mut html = String::from("<p>");
+        for i in 0..300 {
+            html.push_str(&format!("<b style=\"font-size:{i}px\">"));
+        }
+        html.push_str(&"<p>x".repeat(20_000));
+        let limits = Limits {
+            // Well above what the paragraphs alone would need.
+            nodes: 100_000,
+            ..untimed()
+        };
+        let (_, whole) = parse_tree(&html, &limits);
+        assert!(!whole);
+
+        let filter = TokenFilter::new(limits.nodes);
+        let tokenizer = Tokenizer::new(filter, Default::default());
+        let input = BufferQueue::default();
+        input.push_back(html.as_str().into());
+        while !matches!(tokenizer.feed(&input), TokenizerResult::Done) {}
+        // One token may overshoot, by the formatting elements it reopens.
+        assert!(tokenizer.sink.tree.sink.nodes.get() < limits.nodes + 2 * MAX_OPEN);
+
+        let blocks = parse_blocks_within(&html, &limits);
+        assert!(blocks.len() > 10);
+        assert!(is_cut_short(&blocks));
+    }
+
+    #[test]
+    fn long_chapters_are_cut_short_with_a_note() {
+        let paragraphs = "<p>x</p>".repeat(50);
+        for (limits, expected) in [
+            (untimed(), 50),
+            (
+                Limits {
+                    input: 8 * 20 + 2,
+                    ..untimed()
+                },
+                21,
+            ),
+            (
+                Limits {
+                    blocks: 20,
+                    ..untimed()
+                },
+                21,
+            ),
+            (
+                Limits {
+                    time: Duration::ZERO,
+                    ..LIMITS
+                },
+                1,
+            ),
+        ] {
+            let blocks = parse_blocks_within(&paragraphs, &limits);
+            assert_eq!(blocks.len(), expected);
+            assert_eq!(is_cut_short(&blocks), expected != 50);
+        }
+
+        let limits = Limits {
+            inlines: 20,
+            ..untimed()
+        };
+        let blocks = parse_blocks_within(&"x<br/>".repeat(50), &limits);
+        assert_eq!(text_of(&blocks[0]).matches('x').count(), 10);
+        assert!(is_cut_short(&blocks));
+
+        // What was gathered inside a container is kept with it.
+        let limits = Limits {
+            blocks: 20,
+            ..untimed()
+        };
+        for html in [
+            format!("<blockquote>{paragraphs}</blockquote>"),
+            format!("<ul>{}</ul>", "<li>x</li>".repeat(50)),
+            format!("<table>{}</table>", "<tr><td>x</td></tr>".repeat(50)),
+        ] {
+            let blocks = parse_blocks_within(&html, &limits);
+            assert_eq!(blocks.len(), 2, "{html}");
+            assert!(all_text(&blocks[..1]).matches('x').count() >= 9, "{html}");
+            assert!(is_cut_short(&blocks));
+        }
+
+        // Cutting inside a character must not panic.
+        for input in 0..12 {
+            let limits = Limits { input, ..untimed() };
+            let _ = parse_blocks_within("<p>ééé</p>", &limits);
+        }
+    }
+
+    #[test]
+    fn nested_font_sizes_stay_in_range() {
+        for (open, expected) in [
+            ("<big>", MAX_SCALE),
+            ("<span style=\"font-size:xx-large\">", MAX_SCALE),
+            ("<small>", MIN_SCALE),
+            ("<span style=\"FONT-SIZE: Smaller\">", MIN_SCALE),
+        ] {
+            let blocks = parse_blocks(&format!("<div>{}x", open.repeat(30)));
+            let inlines = all_inlines(&blocks);
+            assert!(
+                matches!(&inlines[..], [Inline::Text { style, .. }] if style.scale == expected),
+                "{open} {inlines:?}"
+            );
+        }
+        assert_eq!(clamp_scale(f32::NAN), 1.0);
+        assert_eq!(clamp_scale(f32::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn overlong_links_become_plain_text() {
+        for (len, is_link) in [(MAX_HREF_LEN, true), (MAX_HREF_LEN + 1, false)] {
+            let href = "x".repeat(len);
+            let blocks = parse_blocks(&format!("<p><a href=\"{href}\">text</a></p>"));
+            assert_eq!(text_of(&blocks[0]), "text");
+            assert!(
+                matches!(&all_inlines(&blocks)[0], Inline::Text { href, .. } if href.is_some() == is_link)
+            );
+        }
+
+        // The targets of one unclosed link must not add up without limit.
+        let href = "x".repeat(MAX_HREF_LEN);
+        let html = format!("<a href=\"{href}\">{}", "<p>x</p>".repeat(20_000));
+        let inlines = all_inlines(&parse_blocks_within(&html, &untimed()));
+        assert_eq!(inlines.len(), 20_000);
+        let total: usize = inlines
+            .iter()
+            .map(|i| match i {
+                Inline::Text { href: Some(h), .. } => h.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(total, MAX_HREF_TOTAL);
+    }
+
+    #[test]
+    fn overlong_image_sources_are_dropped() {
+        let path = "x".repeat(MAX_HREF_LEN);
+        let data = format!("DATA:image/png;base64,{path}");
+        for src in [&path, &data] {
+            assert_eq!(checked_src(src).as_deref(), Some(src.as_str()));
+        }
+        assert_eq!(checked_src(&format!("{path}x")), None);
+        let long_data = format!("data:{}", "x".repeat(MAX_DATA_URI_LEN));
+        assert_eq!(checked_src(&long_data), None);
+        assert!(parse_blocks(&format!("<img src=\"{path}x\"/>")).is_empty());
+        let svg = format!("<svg><image xlink:href=\"{path}x\"/></svg>");
+        assert!(parse_blocks(&svg).is_empty());
+    }
+
+    #[test]
+    fn only_used_attributes_reach_the_tree() {
+        assert_eq!(
+            tidy_style("Color: red; TEXT-ALIGN : Center;; bad; font-weight:Bold"),
+            "text-align:center;font-weight:bold;"
+        );
+        assert!(tidy_style(&"font-size:larger;".repeat(1_000)).len() <= MAX_STYLE_LEN);
+
+        let (document, _) = parse_tree("<p id=a class=b style='color:red' align=right>x", &LIMITS);
+        let mut pending = vec![document];
+        while let Some(node) = pending.pop() {
+            if let NodeData::Element { attrs, .. } = &node.data {
+                let attrs = attrs.borrow();
+                assert!(attrs.iter().all(|a| a.name.local.as_ref() == "align"));
+            }
+            pending.extend(node.children.borrow().iter().cloned());
+        }
+    }
+
+    #[test]
+    fn list_numbers_leave_room_to_count() {
+        for (start, expected) in [
+            ("7", 7),
+            ("-1", 1),
+            ("18446744073709551615", MAX_LIST_START),
+            ("99999999999999999999", 1),
+        ] {
+            let blocks = parse_blocks(&format!("<ol start=\"{start}\"><li>x</li></ol>"));
+            assert!(matches!(&blocks[0], Block::List { start, .. } if *start == expected));
+        }
+    }
+
+    #[test]
+    fn slow_markup_is_stopped_in_time() {
+        on_a_small_stack(|| {
+            let attributes: String = (0..300_000).map(|i| format!(" a{i}")).collect();
+            for html in [
+                format!("<p>x</p><p{attributes}>y</p>"),
+                format!("<p>x</p><![CDATA[ > </p{attributes}> ]]>"),
+                format!("<table>{}", "x<i></i>".repeat(100_000)),
+                format!("{}{}", "<x>".repeat(255), "</y>".repeat(1_000_000)),
+                format!("<svg>{}", "<title><style>".repeat(100_000)),
+                "<b><div></b>".repeat(100_000),
+                "<a><table>".repeat(100_000),
+                "&#x110000;&#0;&#99999999999999;&amp".repeat(50_000),
+                "\0<\0".repeat(300_000),
+            ] {
+                let started = Instant::now();
+                let _ = parse_blocks(&html);
+                let start: String = html.chars().take(20).collect();
+                assert!(started.elapsed() < LIMITS.time * 5, "{start}");
+            }
+        });
     }
 }
