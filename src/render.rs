@@ -294,6 +294,10 @@ const MAX_HEADER_ROWS: usize = 50;
 const BLOCK_SIZE: usize = 60;
 /// What an inline fragment counts for besides its text.
 const INLINE_SIZE: usize = 20;
+/// The longest word, in the units of `PIECE_SIZE`, that a cut makes way for.
+const LONGEST_WORD: usize = 1024;
+/// Most combining marks on one character that a cut keeps with it.
+const MAX_MARKS: usize = 16;
 
 /// Split the blocks that are too large to lay out at once into pieces, and drop
 /// the ones that show nothing. `column_weights` says how a table shares its
@@ -361,7 +365,7 @@ fn split_block(block: Block, column_weights: ColumnWeights, out: &mut Vec<Block>
             while !rest.is_empty() {
                 // The line break itself is dropped, as the next piece starts a
                 // new line anyway.
-                let (piece, after) = cut_text(rest, PIECE_SIZE, '\n');
+                let (piece, after) = cut_lines(rest);
                 pieces.push(Block::Pre(piece.to_owned()));
                 rest = after.strip_prefix('\n').unwrap_or(after);
             }
@@ -566,55 +570,39 @@ fn group_within(
     groups
 }
 
-/// Cut a run of text into pieces, at line breaks or between words if there are
-/// any near the place.
+/// Cut a run of text into pieces, as `find_cuts` says.
 fn split_inlines(inlines: Vec<Inline>) -> Vec<Vec<Inline>> {
+    let mut cuts = find_cuts(&inlines).into_iter().peekable();
     let mut pieces = Vec::new();
     let mut piece = Vec::new();
-    let mut size = 0;
-    for inline in inlines {
-        if size >= PIECE_SIZE {
-            let is_place = match &inline {
-                Inline::Break | Inline::Image { .. } => true,
-                Inline::Text { text, .. } => text.starts_with(' '),
-            };
-            if is_place || size >= 2 * PIECE_SIZE {
-                pieces.push(std::mem::take(&mut piece));
-                size = 0;
-                // The next piece starts a new line anyway.
-                if matches!(inline, Inline::Break) {
-                    continue;
-                }
+    for (i, inline) in inlines.into_iter().enumerate() {
+        let mut starts_piece = false;
+        // How much of a text is in the pieces before.
+        let mut start = 0;
+        while let Some(cut) = cuts.next_if(|cut| cut.inline == i) {
+            if let Inline::Text { text, style, href } = &inline
+                && cut.at > start
+            {
+                piece.push(Inline::Text {
+                    text: text[start..cut.at].to_owned(),
+                    style: *style,
+                    href: href.clone(),
+                });
             }
-        }
-        size += inline_size(&inline);
-        let Inline::Text { text, style, href } = inline else {
-            piece.push(inline);
-            continue;
-        };
-        if size <= 2 * PIECE_SIZE {
-            piece.push(Inline::Text { text, style, href });
-            continue;
-        }
-        let mut rest = text.as_str();
-        let mut room = PIECE_SIZE.saturating_sub(size - inline_size_of(rest));
-        while rest.len() > PIECE_SIZE {
-            let (start, after) = cut_text(rest, room, ' ');
-            piece.push(Inline::Text {
-                text: start.to_owned(),
-                style,
-                href: href.clone(),
-            });
             pieces.push(std::mem::take(&mut piece));
-            rest = after;
-            room = PIECE_SIZE;
+            starts_piece = true;
+            start = cut.at;
         }
-        size = inline_size_of(rest);
-        piece.push(Inline::Text {
-            text: rest.to_owned(),
-            style,
-            href,
-        });
+        match inline {
+            // The piece starts a new line anyway.
+            Inline::Break if starts_piece => {}
+            Inline::Text { text, style, href } if start > 0 => piece.push(Inline::Text {
+                text: text[start..].to_owned(),
+                style,
+                href,
+            }),
+            inline => piece.push(inline),
+        }
     }
     if !piece.is_empty() {
         pieces.push(piece);
@@ -622,16 +610,149 @@ fn split_inlines(inlines: Vec<Inline>) -> Vec<Vec<Inline>> {
     pieces
 }
 
-/// Cut text in front of the last `separator` in its first `max` bytes, or right
-/// there if it has none. The first part always has something in it.
-fn cut_text(text: &str, max: usize, separator: char) -> (&str, &str) {
-    if text.len() <= max {
+/// A place in a run of text: in front of this byte of this fragment.
+#[derive(Clone, Copy)]
+struct Place {
+    inline: usize,
+    at: usize,
+    /// What the run counts for up to there.
+    size: usize,
+}
+
+/// Where to cut a run of text into pieces, in order. A piece ends in front of
+/// the last space, line break or image within `PIECE_SIZE`. If it has none, it
+/// goes on to the next one, up to `LONGEST_WORD` further. If there is none that
+/// near either, the cut is between any two characters.
+fn find_cuts(inlines: &[Inline]) -> Vec<Place> {
+    let mut finder = CutFinder {
+        inlines,
+        cuts: Vec::new(),
+        start: 0,
+        between_words: None,
+        within: None,
+    };
+    let mut size = 0;
+    for (i, inline) in inlines.iter().enumerate() {
+        let place = |at, size| Place {
+            inline: i,
+            at,
+            size,
+        };
+        let Inline::Text { text, .. } = inline else {
+            finder.pass(place(0, size), true);
+            size += inline_size(inline);
+            continue;
+        };
+        finder.pass(place(0, size), text.starts_with(' '));
+        for (at, c) in text.char_indices().skip(1) {
+            finder.pass(place(at, size + INLINE_SIZE + at), c == ' ');
+        }
+        size += inline_size(inline);
+    }
+    let end = Place {
+        inline: inlines.len(),
+        at: 0,
+        size,
+    };
+    finder.pass(end, false);
+    finder.cuts
+}
+
+struct CutFinder<'a> {
+    inlines: &'a [Inline],
+    cuts: Vec<Place>,
+    /// What the run counts for up to the start of this piece.
+    start: usize,
+    /// The last place in this piece that is not inside a word.
+    between_words: Option<Place>,
+    /// The last place that keeps this piece within `PIECE_SIZE`.
+    within: Option<Place>,
+}
+
+impl CutFinder<'_> {
+    /// Go on to the next place, after cutting off what has become too large.
+    fn pass(&mut self, place: Place, is_between_words: bool) {
+        if place.size > self.start + PIECE_SIZE
+            && let Some(cut) = self.between_words
+        {
+            self.cut(cut);
+        }
+        if place.size > self.start + PIECE_SIZE + LONGEST_WORD
+            && let Some(cut) = self.within
+        {
+            self.cut(before_marks(self.inlines, cut));
+        }
+        if place.size > self.start + PIECE_SIZE {
+            if is_between_words {
+                self.cut(place);
+            }
+        } else if place.size > self.start {
+            self.within = Some(place);
+            if is_between_words {
+                self.between_words = Some(place);
+            }
+        }
+    }
+
+    fn cut(&mut self, place: Place) {
+        // The rest of a fragment counts as a fragment too.
+        self.start = place.size - if place.at > 0 { INLINE_SIZE } else { 0 };
+        self.between_words = None;
+        self.within = None;
+        self.cuts.push(place);
+    }
+}
+
+/// The place itself, or the start of the character that the marks on both sides
+/// of it belong to. Gives up after `MAX_MARKS`.
+fn before_marks(inlines: &[Inline], place: Place) -> Place {
+    let Some(Inline::Text { text, .. }) = inlines.get(place.inline) else {
+        return place;
+    };
+    let (before, after) = text.split_at(place.at);
+    if place.at == 0 || !after.starts_with(is_mark) {
+        return place;
+    }
+    let mut chars = before.char_indices().rev().take(MAX_MARKS);
+    match chars.find(|(_, c)| !is_mark(*c)) {
+        Some((at, _)) => {
+            let mut size = place.size - (place.at - at);
+            if at == 0 {
+                size -= INLINE_SIZE;
+            }
+            Place { at, size, ..place }
+        }
+        None => place,
+    }
+}
+
+/// Whether a character belongs to the one before it, as a combining accent
+/// does. The standard library has no direct test, but writes these as escapes.
+fn is_mark(c: char) -> bool {
+    c.escape_debug().nth(1) == Some('u')
+}
+
+/// Cut a piece off preformatted text: in front of a line break, or else after a
+/// space, or else between any two characters. The first two may take it up to
+/// `LONGEST_WORD` past `PIECE_SIZE`. The piece always has something in it.
+fn cut_lines(text: &str) -> (&str, &str) {
+    if text.len() <= PIECE_SIZE {
         return (text, "");
     }
-    let end = text.floor_char_boundary(max);
-    let first = text.chars().next().map_or(0, char::len_utf8);
-    let cut = text[..end].rfind(separator).unwrap_or(end);
-    text.split_at(cut.max(first))
+    let end = text.floor_char_boundary(PIECE_SIZE);
+    let far = text.floor_char_boundary(PIECE_SIZE + LONGEST_WORD);
+    let find = |separator| {
+        let before = text[..end].rfind(separator).filter(|&at| at > 0);
+        before.or_else(|| text[end..far].find(separator).map(|at| end + at))
+    };
+    let cut = find('\n').or_else(|| find(' ').map(|at| at + 1));
+    text.split_at(cut.unwrap_or_else(|| {
+        let mut chars = text[..end].char_indices().rev().take(MAX_MARKS);
+        match text[end..].starts_with(is_mark) {
+            true => chars.find(|(_, c)| !is_mark(*c)).map_or(end, |(at, _)| at),
+            false => end,
+        }
+    }))
 }
 
 fn inline_size_of(text: &str) -> usize {
@@ -3176,5 +3297,201 @@ mod tests {
             weights,
         );
         assert!(pieces.len() > 1);
+    }
+
+    fn run(text: impl Into<String>, italic: bool) -> Inline {
+        Inline::Text {
+            text: text.into(),
+            style: SpanStyle {
+                italic,
+                ..SpanStyle::default()
+            },
+            href: None,
+        }
+    }
+
+    /// The text of a run, with a line break for each break and a mark for each
+    /// image.
+    fn run_text(inlines: &[Inline]) -> String {
+        let text = inlines.iter().map(|inline| match inline {
+            Inline::Text { text, .. } => text.as_str(),
+            Inline::Break => "\n",
+            Inline::Image { .. } => "\u{FFFC}",
+        });
+        text.collect()
+    }
+
+    /// Check the pieces of a run against the whole: nothing lost or repeated,
+    /// none too large, and no cut inside a word that ends nearby.
+    fn check_pieces(inlines: &[Inline], name: &str) {
+        let whole = run_text(inlines);
+        // What the run counts for up to each byte of its text.
+        let mut sizes = Vec::with_capacity(whole.len() + 1);
+        let mut total = 0;
+        for inline in inlines {
+            let len = run_text(std::slice::from_ref(inline)).len();
+            let start = total + inline_size(inline) - len;
+            sizes.extend((0..len).map(|i| if i == 0 { total } else { start + i }));
+            total += inline_size(inline);
+        }
+        sizes.push(total);
+
+        let pieces = split_inlines(inlines.to_vec());
+        let last = pieces.len() - 1;
+        let mut at = 0;
+        for (i, piece) in pieces.iter().enumerate() {
+            let size: usize = piece.iter().map(inline_size).sum();
+            assert!(size <= PIECE_SIZE + LONGEST_WORD, "{name}: {size}");
+            let text = run_text(piece);
+            assert!(!text.is_empty(), "{name}: piece {i} is empty");
+            assert!(whole[at..].starts_with(&text), "{name}: piece {i}");
+            at += text.len();
+            if i == last {
+                break;
+            }
+            // A line break at a cut is dropped, as each piece starts a line.
+            if whole[at..].starts_with('\n') {
+                at += 1;
+                continue;
+            }
+            let next = whole[at..].chars().next().unwrap();
+            if matches!(next, ' ' | '\u{FFFC}') {
+                continue;
+            }
+            let places = [' ', '\n', '\u{FFFC}'];
+            let near = |place: usize| sizes[place].abs_diff(sizes[at]) <= LONGEST_WORD;
+            for place in [
+                whole[..at].rfind(places),
+                whole[at..].find(places).map(|p| at + p),
+            ] {
+                assert!(!place.is_some_and(near), "{name}: cut in a word at {at}");
+            }
+            assert!(!is_mark(next), "{name}: cut before a mark at {at}");
+        }
+        assert_eq!(at, whole.len(), "{name}");
+    }
+
+    #[test]
+    fn a_cut_never_falls_inside_a_word() {
+        let plain = "plain words ".repeat(1_700) + "he wrote: “";
+        let letter = "Dear John, I am well. ".repeat(2_300);
+        check_pieces(&[run(plain, false), run(letter, true)], "a long letter");
+
+        // The word at the limit is made of many fragments.
+        let mut inlines = vec![run("a ".repeat(PIECE_SIZE / 2 - 100), false)];
+        inlines.extend((0..200).map(|i| run("word", i % 2 == 0)));
+        inlines.push(run(" and more".repeat(5_000), false));
+        check_pieces(&inlines, "a word in fragments");
+
+        let unbroken = |len: usize| run("x".repeat(len), false);
+        for len in [
+            PIECE_SIZE - INLINE_SIZE,
+            PIECE_SIZE,
+            PIECE_SIZE + 500,
+            90_000,
+        ] {
+            for start in ["", "a ", "a"] {
+                let inlines = [
+                    run(start, true),
+                    unbroken(len),
+                    run(" b".repeat(9_000), true),
+                ];
+                let name = format!("{start:?} and {len}");
+                check_pieces(&inlines[usize::from(start.is_empty())..], &name);
+            }
+        }
+
+        for text in ["日本語", "é", "e\u{301}", "a\u{301}\u{323}", "🙂"] {
+            for start in 0..5 {
+                let text = "x".repeat(start) + &text.repeat(20_000);
+                check_pieces(&[run(text, false)], "no spaces");
+            }
+        }
+        check_pieces(&vec![Inline::Break; 10_000], "breaks");
+    }
+
+    #[test]
+    fn preformatted_text_is_cut_at_a_line_or_a_space() {
+        let lines = |line: &str| line.repeat(100_000 / line.len());
+        for (text, separator) in [
+            (lines("a line\n"), "\n"),
+            (lines("only words "), ""),
+            (lines("\n"), "\n"),
+            (format!("\n{}\nend", lines("one line ")), ""),
+            (lines("日本e\u{301}"), ""),
+            // The next separator is a little past the limit.
+            (format!("{}\nb", "x".repeat(PIECE_SIZE + 1_000)), "\n"),
+            (format!("{} b", "x".repeat(PIECE_SIZE + 1_000)), ""),
+        ] {
+            let name = &text[..text.floor_char_boundary(20)];
+            let mut rest = text.as_str();
+            while !rest.is_empty() {
+                let (piece, after) = cut_lines(rest);
+                assert!(!piece.is_empty(), "{name:?}");
+                assert!(piece.len() <= PIECE_SIZE + LONGEST_WORD, "{name:?}");
+                assert!(!after.starts_with(is_mark), "{name:?}");
+                assert!(
+                    after.is_empty()
+                        || after.starts_with('\n')
+                        || separator.is_empty() && (piece.ends_with(' ') || !text.contains(' ')),
+                    "{name:?}"
+                );
+                rest = after.strip_prefix('\n').unwrap_or(after);
+            }
+        }
+    }
+
+    #[test]
+    fn any_run_is_split_well() {
+        // A small generator, so that each run of the test is the same.
+        let mut state = 1u64;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let texts = [
+            "word ",
+            " word",
+            "x",
+            "日本",
+            "e\u{301}",
+            "ā b",
+            "longer words ",
+        ];
+        for case in 0..400 {
+            let mut inlines = Vec::new();
+            let mut size = 0;
+            // Mostly tiny fragments in some, mostly huge ones in others.
+            let widest = [2, 40, 3_000, 20_000, 100_000][random(5)];
+            let kinds = 1 + random(texts.len());
+            while size < 100_000 && inlines.len() < 6_000 {
+                let inline = match random(60) {
+                    0 => Inline::Break,
+                    1 => Inline::Image {
+                        src: String::new(),
+                        alt: String::new(),
+                    },
+                    _ => {
+                        let unit = texts[random(kinds)];
+                        let mut text = unit.repeat(1 + random(widest) / unit.len());
+                        if random(4) == 0 {
+                            text.push(' ');
+                        }
+                        let mut inline = run(text, random(2) == 0);
+                        if let Inline::Text { href, .. } = &mut inline
+                            && random(5) == 0
+                        {
+                            *href = Some("a".to_owned());
+                        }
+                        inline
+                    }
+                };
+                size += inline_size(&inline);
+                inlines.push(inline);
+            }
+            check_pieces(&inlines, &format!("case {case}"));
+        }
     }
 }
