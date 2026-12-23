@@ -9,9 +9,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use egui::{
-    Align, Align2, ColorImage, Context, CornerRadius, FontFamily, FontId, Frame, Id, Image, Key,
-    Layout, Margin, Order, PointerButton, Pos2, Rangef, Rect, Response, RichText, ScrollArea,
-    Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand,
+    Align, Align2, Color32, ColorImage, Context, CornerRadius, FontFamily, FontId, Frame, Id,
+    Image, Key, Layout, Margin, Order, PointerButton, Pos2, Rangef, Rect, Response, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    ViewportCommand,
 };
 
 use crate::book::{Book, TocNode};
@@ -21,6 +22,12 @@ use crate::theme;
 
 const WINDOW_ICON: &[u8] = include_bytes!("../assets/icon-256.png");
 const BAR_HEIGHT: f32 = 48.0;
+/// The title bar's icon, in points.
+const ICON_SIZE: f32 = 22.0;
+/// Below this width the title bar drops its icon and gaps to make room.
+const COMPACT_BAR_WIDTH: f32 = 400.0;
+/// Below this width it drops the open button too (Ctrl+O still works).
+const OPEN_BUTTON_WIDTH: f32 = 224.0;
 const TOC_WIDTH: f32 = 190.0;
 /// How close to the window edge the pointer must be to resize the window.
 const RESIZE_MARGIN: i8 = 5;
@@ -176,20 +183,16 @@ impl ReaderApp {
     #[doc(hidden)]
     pub fn from_state(ctx: &Context, state: State, pending_path: Option<PathBuf>) -> Self {
         ctx.set_fonts(theme::font_definitions());
-        ctx.set_visuals(theme::visuals());
+        // Dark only: a light system theme must not restyle anything.
+        ctx.set_theme(egui::Theme::Dark);
+        for egui_theme in [egui::Theme::Dark, egui::Theme::Light] {
+            ctx.set_visuals_of(egui_theme, theme::visuals());
+        }
         // We own the zoom shortcuts so the chosen UI scale is saved with the
         // rest of the settings.
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
 
         ctx.set_zoom_factor(state.ui_scale);
-        let icon = window_icon().map(|data| {
-            let image = ColorImage::from_rgba_unmultiplied(
-                [data.width as usize, data.height as usize],
-                data.rgba.as_slice(),
-            );
-            ctx.load_texture("app-icon", image, TextureOptions::LINEAR)
-        });
-
         Self {
             state,
             screen: Screen::Home,
@@ -197,9 +200,26 @@ impl ReaderApp {
             pending_path,
             textures: HashMap::new(),
             blocks: HashMap::new(),
-            icon,
+            icon: None,
             settings_open: false,
         }
+    }
+
+    /// Keep the title bar's icon at exactly the pixels it is drawn with. It is
+    /// shrunk here because the GPU's filtering smudges a large icon.
+    fn size_icon(&mut self, ctx: &Context) {
+        let pixels = (ICON_SIZE * ctx.pixels_per_point()).round() as u32;
+        if let Some(icon) = &self.icon
+            && icon.size()[0] == pixels as usize
+        {
+            return;
+        }
+        self.icon = image::load_from_memory(WINDOW_ICON).ok().map(|full| {
+            let small = full.resize_exact(pixels, pixels, image::imageops::FilterType::Lanczos3);
+            let image =
+                ColorImage::from_rgba_unmultiplied([pixels as usize; 2], small.to_rgba8().as_raw());
+            ctx.load_texture("app-icon", image, TextureOptions::LINEAR)
+        });
     }
 
     fn open_book(&mut self, path: PathBuf, ctx: &Context) {
@@ -276,7 +296,7 @@ impl ReaderApp {
                     ui.label(
                         RichText::new(message)
                             .font(theme::label_font())
-                            .color(theme::BEAK),
+                            .color(theme::TEXT),
                     );
                     dismiss = link_button(ui, "Dismiss").clicked();
                 });
@@ -621,6 +641,7 @@ impl ReaderApp {
             self.open_book(path, &ctx);
         }
 
+        self.size_icon(&ctx);
         let bar = self.top_bar(root);
         self.apply_bar_actions(bar.actions, &ctx);
 
@@ -846,7 +867,6 @@ impl ReaderApp {
         let is_about = matches!(self.screen, Screen::About);
         let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         let settings_open = self.settings_open;
-        let narrow = ui.available_width() < 820.0;
         let title = match &self.screen {
             Screen::Reader(reader) => match &reader.book.author {
                 Some(author) => format!("{} — {}", reader.book.title, author),
@@ -881,17 +901,38 @@ impl ReaderApp {
                         .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                 }
 
+                // In a small window the title gives up its room first, then
+                // the text size buttons, so that nothing ever overlaps.
+                let compact = rect.width() < COMPACT_BAR_WIDTH;
+                let gap = |ui: &mut Ui, width: f32| {
+                    if !compact {
+                        ui.add_space(width);
+                    }
+                };
+
                 ui.allocate_ui_with_layout(
                     rect.size(),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.add_space(if cfg!(target_os = "macos") { 78.0 } else { 8.0 });
-                        if let Some(icon) = &icon {
-                            ui.add(Image::new(icon).fit_to_exact_size(Vec2::splat(22.0)));
+                        use egui::emath::GuiRounding as _;
+                        if compact {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                        }
+                        if cfg!(target_os = "macos") {
+                            ui.add_space(78.0);
+                        } else {
+                            gap(ui, 8.0);
+                        }
+                        if !compact && let Some(icon) = &icon {
+                            let (slot, _) =
+                                ui.allocate_exact_size(Vec2::splat(ICON_SIZE), Sense::hover());
+                            // On whole pixels, so none of it is smeared.
+                            let slot = slot.round_to_pixels(ui.pixels_per_point());
+                            Image::new(icon).paint_at(ui, slot);
                         }
 
                         if is_reader {
-                            ui.add_space(4.0);
+                            gap(ui, 4.0);
                             if icon_button(ui, Icon::Contents, contents_open)
                                 .on_hover_text("Contents (Ctrl+B)")
                                 .clicked()
@@ -901,46 +942,22 @@ impl ReaderApp {
                         }
 
                         if is_reader || is_about {
-                            ui.add_space(4.0);
+                            gap(ui, 4.0);
                             if icon_button(ui, Icon::Back, false)
                                 .on_hover_text("Library")
                                 .clicked()
                             {
                                 actions.push(BarAction::Home);
                             }
-                            ui.add_space(6.0);
-                            if is_about {
-                                ui.label(muted_label("About & licences"));
-                            } else if !narrow {
-                                let title_width = (ui.available_width() - 330.0).clamp(60.0, 360.0);
-                                ui.add_sized(
-                                    [title_width, 20.0],
-                                    egui::Label::new(
-                                        RichText::new(&title)
-                                            .font(theme::body_font(15.0))
-                                            .color(theme::MUTED),
-                                    )
-                                    .truncate()
-                                    .selectable(false),
-                                );
-                            }
+                            gap(ui, 6.0);
                         } else {
+                            // Text needs room from the edge even when compact.
                             ui.add_space(8.0);
-                            if !narrow {
-                                ui.label(
-                                    RichText::new("EPUB READER")
-                                        .font(FontId::new(
-                                            15.0,
-                                            FontFamily::Name(theme::FONT_DISPLAY.into()),
-                                        ))
-                                        .color(theme::TEXT),
-                                );
-                            }
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !cfg!(target_os = "macos") {
-                                ui.add_space(4.0);
+                                gap(ui, 4.0);
                                 if icon_button(ui, Icon::Close, false)
                                     .on_hover_text("Close")
                                     .clicked()
@@ -965,8 +982,10 @@ impl ReaderApp {
                                 {
                                     ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
                                 }
-                                ui.add_space(6.0);
-                                bar_separator(ui);
+                                if !compact {
+                                    ui.add_space(6.0);
+                                    bar_separator(ui);
+                                }
                             }
 
                             let gear = icon_button(ui, Icon::Settings, settings_open)
@@ -976,40 +995,53 @@ impl ReaderApp {
                                 actions.push(BarAction::ToggleSettings);
                             }
 
-                            ui.add_space(2.0);
-                            if icon_button(ui, Icon::Open, false)
-                                .on_hover_text("Open book (Ctrl+O)")
-                                .clicked()
+                            gap(ui, 2.0);
+                            if rect.width() >= OPEN_BUTTON_WIDTH
+                                && icon_button(ui, Icon::Open, false)
+                                    .on_hover_text("Open book (Ctrl+O)")
+                                    .clicked()
                             {
                                 actions.push(BarAction::Open);
                             }
 
-                            if is_reader {
-                                ui.add_space(2.0);
-                                if !narrow {
-                                    if bar_text_button(ui, "A+")
-                                        .on_hover_text("Bigger text")
-                                        .clicked()
-                                    {
-                                        actions.push(BarAction::Bigger);
-                                    }
-                                    if bar_text_button(ui, "A−")
-                                        .on_hover_text("Smaller text")
-                                        .clicked()
-                                    {
-                                        actions.push(BarAction::Smaller);
-                                    }
-                                    ui.add_space(2.0);
+                            let pair = 2.0 * (32.0 + ui.spacing().item_spacing.x);
+                            if is_reader && ui.available_width() >= pair {
+                                gap(ui, 2.0);
+                                if bar_text_button(ui, "A+")
+                                    .on_hover_text("Bigger text")
+                                    .clicked()
+                                {
+                                    actions.push(BarAction::Bigger);
+                                }
+                                if bar_text_button(ui, "A−")
+                                    .on_hover_text("Smaller text")
+                                    .clicked()
+                                {
+                                    actions.push(BarAction::Smaller);
                                 }
                             }
+
+                            // The title takes what is left, after the buttons.
+                            gap(ui, 8.0);
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                if ui.available_width() < 24.0 {
+                                    return;
+                                }
+                                let title = if is_reader {
+                                    RichText::new(&title)
+                                        .font(theme::body_font(15.0))
+                                        .color(theme::MUTED)
+                                } else if is_about {
+                                    muted_label("About & licences")
+                                } else {
+                                    RichText::new("EPUB READER")
+                                        .font(theme::heading_font(15.0))
+                                        .color(theme::TEXT)
+                                };
+                                ui.add(egui::Label::new(title).truncate().selectable(false));
+                            });
                         });
                     },
-                );
-
-                ui.painter().hline(
-                    rect.x_range(),
-                    rect.bottom() - 0.5,
-                    Stroke::new(1.0, theme::LINE),
                 );
             });
 
@@ -1024,8 +1056,18 @@ impl ReaderApp {
             return;
         }
 
-        let width = (ctx.content_rect().width() - 24.0).clamp(260.0, 300.0);
-        let x = (ctx.content_rect().right() - width - 32.0).max(10.0);
+        /// Space kept between the popover and the window's edges.
+        const MARGIN: f32 = 8.0;
+        const PADDING: Margin = Margin::symmetric(14, 10);
+        // What is left of the window once the margins, padding and border are
+        // taken out. The contents scroll if they cannot fit in it.
+        let screen = ctx.content_rect();
+        let frame_size = PADDING.sum() + Vec2::splat(2.0);
+        let room = Vec2::new(
+            screen.width() - 2.0 * MARGIN,
+            screen.height() - BAR_HEIGHT - 2.0 * MARGIN,
+        ) - frame_size;
+        let width = room.x.min(300.0);
         let mut open_about = false;
         let mut reset = false;
 
@@ -1036,115 +1078,122 @@ impl ReaderApp {
             .resizable(false)
             .collapsible(false)
             .movable(false)
-            .fixed_pos(Pos2::new(x, BAR_HEIGHT + 8.0))
+            .anchor(Align2::RIGHT_TOP, [-MARGIN, BAR_HEIGHT + MARGIN])
             .frame(
                 Frame::NONE
                     .fill(theme::BLACK)
                     .stroke(Stroke::new(1.0, theme::LINE))
-                    .inner_margin(Margin::symmetric(14, 10)),
+                    .inner_margin(PADDING),
             )
             .show(ctx, |ui| {
-                ui.set_min_width(width);
-                ui.set_max_width(width);
+                ScrollArea::both()
+                    .max_width(width)
+                    .max_height(room.y)
+                    .show(ui, |ui| {
+                        ui.set_min_width(width);
+                        ui.set_max_width(width);
 
-                setting_row(ui, "Typeface", |ui| {
-                    if let Some(typeface) = typeface_choice(ui, self.state.typeface) {
-                        self.state.typeface = typeface;
-                        self.state.save();
-                    }
-                });
+                        setting_row(ui, "Typeface", |ui| {
+                            if let Some(typeface) = typeface_choice(ui, self.state.typeface) {
+                                self.state.typeface = typeface;
+                                self.state.save();
+                            }
+                        });
 
-                setting_row(ui, "Font size", |ui| {
-                    let (minus, plus) = stepper(
-                        ui,
-                        &format!("{}", self.state.font_size.round()),
-                        self.state.font_size > 12.0,
-                        self.state.font_size < 40.0,
-                    );
-                    if minus {
-                        self.state.font_size = (self.state.font_size - 1.0).max(12.0);
-                        self.state.save();
-                    }
-                    if plus {
-                        self.state.font_size = (self.state.font_size + 1.0).min(40.0);
-                        self.state.save();
-                    }
-                });
+                        setting_row(ui, "Font size", |ui| {
+                            let (minus, plus) = stepper(
+                                ui,
+                                &format!("{}", self.state.font_size.round()),
+                                self.state.font_size > 12.0,
+                                self.state.font_size < 40.0,
+                            );
+                            if minus {
+                                self.state.font_size = (self.state.font_size - 1.0).max(12.0);
+                                self.state.save();
+                            }
+                            if plus {
+                                self.state.font_size = (self.state.font_size + 1.0).min(40.0);
+                                self.state.save();
+                            }
+                        });
 
-                setting_row(ui, "Line spacing", |ui| {
-                    let (minus, plus) = stepper(
-                        ui,
-                        &format!("{:.2}", self.state.line_height),
-                        self.state.line_height > 1.2,
-                        self.state.line_height < 2.2,
-                    );
-                    if minus {
-                        self.state.line_height =
-                            ((self.state.line_height - 0.05) * 100.0).round() / 100.0;
-                        self.state.line_height = self.state.line_height.max(1.2);
-                        self.state.save();
-                    }
-                    if plus {
-                        self.state.line_height =
-                            ((self.state.line_height + 0.05) * 100.0).round() / 100.0;
-                        self.state.line_height = self.state.line_height.min(2.2);
-                        self.state.save();
-                    }
-                });
+                        setting_row(ui, "Line spacing", |ui| {
+                            let (minus, plus) = stepper(
+                                ui,
+                                &format!("{:.2}", self.state.line_height),
+                                self.state.line_height > 1.2,
+                                self.state.line_height < 2.2,
+                            );
+                            if minus {
+                                self.state.line_height =
+                                    ((self.state.line_height - 0.05) * 100.0).round() / 100.0;
+                                self.state.line_height = self.state.line_height.max(1.2);
+                                self.state.save();
+                            }
+                            if plus {
+                                self.state.line_height =
+                                    ((self.state.line_height + 0.05) * 100.0).round() / 100.0;
+                                self.state.line_height = self.state.line_height.min(2.2);
+                                self.state.save();
+                            }
+                        });
 
-                setting_row(ui, "UI scale", |ui| {
-                    let (minus, plus) = stepper(
-                        ui,
-                        &format!("{:.0}%", self.state.ui_scale * 100.0),
-                        self.state.ui_scale > 0.8,
-                        self.state.ui_scale < 2.0,
-                    );
-                    if minus {
-                        self.set_ui_scale(ctx, self.state.ui_scale - 0.1);
-                    }
-                    if plus {
-                        self.set_ui_scale(ctx, self.state.ui_scale + 0.1);
-                    }
-                });
+                        setting_row(ui, "UI scale", |ui| {
+                            let (minus, plus) = stepper(
+                                ui,
+                                &format!("{:.0}%", self.state.ui_scale * 100.0),
+                                self.state.ui_scale > 0.8,
+                                self.state.ui_scale < 2.0,
+                            );
+                            if minus {
+                                self.set_ui_scale(ctx, self.state.ui_scale - 0.1);
+                            }
+                            if plus {
+                                self.set_ui_scale(ctx, self.state.ui_scale + 0.1);
+                            }
+                        });
 
-                setting_row(ui, "Column width", |ui| {
-                    let (minus, plus) = stepper(
-                        ui,
-                        &format!("{:.0}", self.state.column_width),
-                        self.state.column_width > 480.0,
-                        self.state.column_width < 900.0,
-                    );
-                    if minus {
-                        self.state.column_width = (self.state.column_width - 20.0).max(480.0);
-                        self.state.save();
-                    }
-                    if plus {
-                        self.state.column_width = (self.state.column_width + 20.0).min(900.0);
-                        self.state.save();
-                    }
-                });
+                        setting_row(ui, "Column width", |ui| {
+                            let (minus, plus) = stepper(
+                                ui,
+                                &format!("{:.0}", self.state.column_width),
+                                self.state.column_width > 480.0,
+                                self.state.column_width < 900.0,
+                            );
+                            if minus {
+                                self.state.column_width =
+                                    (self.state.column_width - 20.0).max(480.0);
+                                self.state.save();
+                            }
+                            if plus {
+                                self.state.column_width =
+                                    (self.state.column_width + 20.0).min(900.0);
+                                self.state.save();
+                            }
+                        });
 
-                ui.add_space(8.0);
-                rule(ui);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(muted_label(&format!(
-                        "Version {}",
-                        env!("CARGO_PKG_VERSION")
-                    )));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if link_button(ui, "Reset").clicked() {
-                            reset = true;
+                        ui.add_space(8.0);
+                        rule(ui);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(muted_label(&format!(
+                                "Version {}",
+                                env!("CARGO_PKG_VERSION")
+                            )));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if link_button(ui, "Reset").clicked() {
+                                    reset = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        nz_mark(ui);
+                        ui.add_space(10.0);
+                        if link_button(ui, "About & licences").clicked() {
+                            open_about = true;
                         }
                     });
-                });
-
-                ui.add_space(10.0);
-                nz_mark(ui);
-                ui.add_space(10.0);
-                if link_button(ui, "About & licences").clicked() {
-                    open_about = true;
-                }
             });
 
         let pointer = ctx.input(|i| i.pointer.interact_pos());
@@ -1184,6 +1233,7 @@ impl ReaderApp {
     // -- Home -------------------------------------------------------------
 
     fn home_ui(&mut self, ui: &mut Ui) {
+        const RECENT_ROW: f32 = 32.0;
         let ctx = ui.ctx().clone();
         let mut open_request = false;
         let mut open_path: Option<PathBuf> = None;
@@ -1229,10 +1279,12 @@ impl ReaderApp {
                                 ui.add_space(12.0);
                                 for recent in &recents {
                                     ui.horizontal(|ui| {
+                                        // As tall as the button, so both centre.
+                                        ui.set_min_height(RECENT_ROW);
                                         let title_width = (ui.available_width() - 100.0).max(80.0);
                                         let label = ui
                                             .allocate_ui_with_layout(
-                                                Vec2::new(title_width, 28.0),
+                                                Vec2::new(title_width, RECENT_ROW),
                                                 Layout::left_to_right(Align::Center),
                                                 |ui| {
                                                     ui.set_min_width(title_width);
@@ -1244,6 +1296,7 @@ impl ReaderApp {
                                                                 ))
                                                                 .color(theme::TEXT),
                                                         )
+                                                        .truncate()
                                                         .selectable(false)
                                                         .sense(Sense::click()),
                                                     )
@@ -1272,7 +1325,7 @@ impl ReaderApp {
                                 ui.label(
                                     RichText::new(message.as_str())
                                         .font(theme::label_font())
-                                        .color(theme::BEAK),
+                                        .color(theme::TEXT),
                                 );
                             });
                         }
@@ -1334,14 +1387,7 @@ impl ReaderApp {
                                 .font(theme::body_font(theme::BODY_SIZE))
                                 .color(theme::TEXT),
                         );
-                        ui.label(
-                            RichText::new(include_str!("../assets/fonts/OFL-Geist.txt").trim())
-                                .font(FontId::new(
-                                    11.0,
-                                    FontFamily::Name(theme::FONT_MONO.into()),
-                                ))
-                                .color(theme::MUTED),
-                        );
+                        licence_text(ui, include_str!("../assets/fonts/OFL-Geist.txt").trim());
                         ui.add_space(60.0);
                     });
                 });
@@ -1391,19 +1437,29 @@ impl ReaderApp {
 
         if show_toc {
             egui::Panel::left("reader_toc")
-                .frame(Frame::NONE.fill(theme::BLACK))
+                .frame(
+                    Frame::NONE
+                        .fill(theme::BLACK)
+                        .inner_margin(Margin::symmetric(8, 0)),
+                )
                 .exact_size(TOC_WIDTH)
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.add_space(12.0);
-                    if let Some(texture) = self.texture_for(&ctx, COVER_KEY) {
-                        ui.add(
-                            Image::new(&texture)
-                                .max_size(Vec2::new(ui.available_width() - 16.0, 260.0)),
-                        );
-                        ui.add_space(12.0);
-                    }
-                    ui.label(muted_label("CONTENTS"));
+                    // Entries indent themselves by 8, so the header does too.
+                    let header = Frame::NONE.inner_margin(Margin::symmetric(8, 0));
+                    header.show(ui, |ui| {
+                        if let Some(texture) = self.texture_for(&ctx, COVER_KEY) {
+                            // Leave most of a short window to the entries.
+                            let height = (ui.available_height() * 0.4).min(260.0);
+                            ui.add(
+                                Image::new(&texture)
+                                    .max_size(Vec2::new(ui.available_width(), height)),
+                            );
+                            ui.add_space(12.0);
+                        }
+                        ui.label(muted_label("CONTENTS"));
+                    });
                     ui.add_space(8.0);
                     ScrollArea::vertical().id_salt("toc").show(ui, |ui| {
                         for node in toc.iter() {
@@ -1444,7 +1500,11 @@ impl ReaderApp {
                             chapter_delta += 1;
                         }
                         ui.add_space(12.0);
-                        let width = ui.available_width().max(40.0);
+                        let width = ui.available_width();
+                        // No progress bar rather than one over the buttons.
+                        if width < 24.0 {
+                            return;
+                        }
                         let (rect, _) =
                             ui.allocate_exact_size(Vec2::new(width, 10.0), Sense::hover());
                         let bar = Rect::from_min_max(
@@ -1658,6 +1718,41 @@ fn column<R>(ui: &mut Ui, max_width: f32, add_contents: impl FnOnce(&mut Ui) -> 
     .inner
 }
 
+/// A licence in small monospace type. Its lines of dashes are drawn as rules,
+/// because Geist Mono joins runs of hyphens into ligatures.
+fn licence_text(ui: &mut Ui, text: &str) {
+    let font = FontId::new(11.0, FontFamily::Name(theme::FONT_MONO.into()));
+    let (dash, row) = ui.fonts_mut(|f| (f.glyph_width(&font, '-'), f.row_height(&font)));
+    let paragraph = |ui: &mut Ui, lines: &mut Vec<&str>| {
+        if !lines.is_empty() {
+            let text = RichText::new(lines.join("\n"))
+                .font(font.clone())
+                .color(theme::MUTED);
+            ui.label(text);
+            lines.clear();
+        }
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut lines = Vec::new();
+        for line in text.lines() {
+            if line.is_empty() || line.chars().any(|c| c != '-') {
+                lines.push(line);
+                continue;
+            }
+            paragraph(ui, &mut lines);
+            let width = (dash * line.len() as f32).min(ui.available_width());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, row), Sense::hover());
+            ui.painter().hline(
+                rect.x_range(),
+                rect.center().y,
+                Stroke::new(1.0, theme::LINE),
+            );
+        }
+        paragraph(ui, &mut lines);
+    });
+}
+
 #[derive(Clone, Copy)]
 enum Icon {
     Open,
@@ -1694,7 +1789,7 @@ fn icon_button(ui: &mut Ui, icon: Icon, active: bool) -> Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn draw_icon(painter: &egui::Painter, icon: Icon, rect: Rect, colour: egui::Color32) {
+fn draw_icon(painter: &egui::Painter, icon: Icon, rect: Rect, colour: Color32) {
     let c = rect.center();
     let stroke = Stroke::new(1.7, colour);
     match icon {
@@ -1812,9 +1907,9 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, rect: Rect, colour: egui::Colo
 }
 
 fn bar_text_button(ui: &mut Ui, label: &str) -> Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), theme::button_font(), theme::TEXT);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), theme::button_font(), Color32::PLACEHOLDER);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(32.0, 30.0), Sense::click_and_drag());
     let hovered = response.hovered();
     if hovered {
@@ -1960,9 +2055,11 @@ fn typeface_choice(ui: &mut Ui, current: Typeface) -> Option<Typeface> {
 }
 
 fn link_button(ui: &mut Ui, label: &str) -> Response {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.to_uppercase(), theme::button_font(), theme::BEAK);
+    let galley = ui.painter().layout_no_wrap(
+        label.to_uppercase(),
+        theme::button_font(),
+        Color32::PLACEHOLDER,
+    );
     let size = galley.size() + Vec2::new(0.0, 6.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hovered = response.hovered();
@@ -2033,7 +2130,9 @@ fn barcode(ui: &mut Ui, text: &str, size: f32) {
     const CHAR_MODULES: f32 = 16.0;
     let encoded = theme::code39(text);
     let modules = (encoded.len() as f32 * CHAR_MODULES - 1.0).max(1.0);
-    let module = (size * 0.03).min(ui.available_width() / modules);
+    // Narrow windows still get a quiet zone at each side, so it scans.
+    let room = (ui.available_width() - 32.0).max(0.0);
+    let module = (size * 0.03).min(room / modules);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(modules * module, size), Sense::hover());
 
     let pixels_per_point = ui.pixels_per_point();
@@ -2069,9 +2168,10 @@ fn barcode(ui: &mut Ui, text: &str, size: f32) {
 /// Square, flat button per style guide §5.6.
 fn nb_button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     let text = label.to_uppercase();
+    // A placeholder, so the colour chosen below applies when it is painted.
     let galley = ui
         .painter()
-        .layout_no_wrap(text, theme::button_font(), theme::TEXT);
+        .layout_no_wrap(text, theme::button_font(), Color32::PLACEHOLDER);
     let size = galley.size() + Vec2::new(28.0, 18.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hovered = response.hovered();
@@ -2086,7 +2186,11 @@ fn nb_button(ui: &mut Ui, label: &str, primary: bool) -> Response {
     } else {
         (theme::BLACK, theme::BEAK)
     };
-    let stroke = theme::BEAK;
+    let stroke = if primary && hovered {
+        theme::TEXT
+    } else {
+        theme::BEAK
+    };
     ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
     ui.painter().rect_stroke(
         rect,
