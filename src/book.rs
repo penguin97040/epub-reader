@@ -5,12 +5,13 @@
 //! network.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read, Seek, Write};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use epub::doc::{EpubDoc, NavPoint};
 use html5ever::parse_document;
@@ -40,10 +41,12 @@ const MAX_NAMESPACE_BYTES: usize = 64 * 1024 * 1024;
 /// Longest archive path of those files. The crate copies the folder part to
 /// every entry they list.
 const MAX_PACKAGE_PATH: usize = 512;
-/// Deepest nesting allowed in a chapter or a navigation document.
+/// Deepest nesting allowed in a navigation document.
 const MAX_MARKUP_DEPTH: usize = 2_000;
 /// Most places in a MOBI book that its links can lead to.
 const MAX_MOBI_TARGETS: usize = 20_000;
+/// Most bytes of pictures kept in memory after they are read.
+const PICTURE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Stack for the loader thread.
 const LOADER_STACK: usize = 64 * 1024 * 1024;
 
@@ -51,9 +54,9 @@ const LOADER_STACK: usize = 64 * 1024 * 1024;
 struct Limits {
     /// Most entries in an EPUB archive.
     entries: usize,
-    /// Most bytes one archive entry may expand to.
+    /// Most bytes one archive entry may expand to, other than a picture.
     entry_bytes: u64,
-    /// Most bytes read from one book, counted after decompression.
+    /// Most bytes read to open a book, counted after decompression.
     total_bytes: u64,
     /// Most bytes in the container, package and NCX files together.
     package_bytes: usize,
@@ -61,8 +64,8 @@ struct Limits {
     chapters: usize,
     /// Most bytes of chapter text.
     text_bytes: usize,
-    /// Most bytes of images. Images past this are left out.
-    image_bytes: usize,
+    /// Most bytes one picture may expand to. Larger ones are not shown.
+    picture_bytes: usize,
 }
 
 const LIMITS: Limits = Limits {
@@ -72,7 +75,7 @@ const LIMITS: Limits = Limits {
     package_bytes: 16 * 1024 * 1024,
     chapters: 10_000,
     text_bytes: 256 * 1024 * 1024,
-    image_bytes: 512 * 1024 * 1024,
+    picture_bytes: 128 * 1024 * 1024,
 };
 
 /// Shown in place of a section that cannot be read, so later sections keep
@@ -124,8 +127,187 @@ pub struct Book {
     /// Normalised archive path of each chapter, for resolving internal links.
     /// A MOBI book has no such files, so its sections get made-up names.
     pub chapter_paths: Vec<String>,
-    /// Asset bytes keyed by normalised path (EPUB) or `recindex:NNNNNN` (MOBI).
-    pub assets: HashMap<String, Vec<u8>>,
+    /// Pictures named by normalised path (EPUB) or `recindex:NNNNNN` (MOBI).
+    pub assets: Assets,
+}
+
+/// The name of the cover among a book's pictures, whatever its own name is.
+pub const COVER_KEY: &str = "cover:__";
+
+/// The pictures of an open book, read from its file when they are needed.
+///
+/// The file stays open, so that a read need not parse the archive's directory
+/// again, and so that a file put in its place does not mix with this one. The
+/// contents can still change, or go away with their disk: then a read gives
+/// `None` or bytes that do not decode.
+pub struct Assets {
+    names: HashMap<String, Picture>,
+    /// Behind a lock, as reading moves the place in the file.
+    store: Mutex<PictureStore>,
+    /// Most bytes one picture may expand to.
+    max_bytes: usize,
+}
+
+struct PictureStore {
+    source: Source,
+    cache: PictureCache,
+}
+
+/// Where a picture is in the book's file.
+#[derive(Clone, Copy)]
+struct Picture {
+    /// Number of the archive entry (EPUB) or offset in the file (MOBI).
+    position: u64,
+    /// The size the file declares, which is only a hint.
+    size: u64,
+}
+
+enum Source {
+    Epub(ZipArchive<BufReader<File>>),
+    Mobi(File),
+    /// Pictures for tests, by position.
+    #[cfg(test)]
+    Memory(Vec<Vec<u8>>),
+}
+
+impl Source {
+    /// Read up to `limit` bytes of a picture. `None` if it is damaged.
+    fn read(&mut self, picture: Picture, limit: u64, bytes: &mut Vec<u8>) -> Option<()> {
+        match self {
+            Source::Epub(zip) => {
+                let position = usize::try_from(picture.position).ok()?;
+                let entry = zip.by_index(position).ok()?;
+                entry.take(limit).read_to_end(bytes).ok()?;
+            }
+            Source::Mobi(file) => {
+                file.seek(SeekFrom::Start(picture.position)).ok()?;
+                let limit = limit.min(picture.size);
+                file.take(limit).read_to_end(bytes).ok()?;
+            }
+            #[cfg(test)]
+            Source::Memory(pictures) => {
+                let stored = pictures[picture.position as usize].as_slice();
+                stored.take(limit).read_to_end(bytes).ok()?;
+            }
+        }
+        Some(())
+    }
+}
+
+/// Pictures read lately, by position, the latest last.
+#[derive(Default)]
+struct PictureCache {
+    pictures: VecDeque<(u64, Arc<[u8]>)>,
+    bytes: usize,
+}
+
+impl PictureCache {
+    fn get(&mut self, position: u64) -> Option<Arc<[u8]>> {
+        let at = self.pictures.iter().position(|(p, _)| *p == position)?;
+        let picture = self.pictures.remove(at)?;
+        let bytes = Arc::clone(&picture.1);
+        self.pictures.push_back(picture);
+        Some(bytes)
+    }
+
+    fn insert(&mut self, position: u64, bytes: &Arc<[u8]>) {
+        // One this large would only push out all the others.
+        if bytes.len() > PICTURE_CACHE_BYTES {
+            return;
+        }
+        self.bytes += bytes.len();
+        self.pictures.push_back((position, Arc::clone(bytes)));
+        while self.bytes > PICTURE_CACHE_BYTES
+            && let Some((_, oldest)) = self.pictures.pop_front()
+        {
+            self.bytes -= oldest.len();
+        }
+    }
+}
+
+impl Assets {
+    fn new(names: HashMap<String, Picture>, source: Source, limits: &Limits) -> Self {
+        Assets {
+            names,
+            store: Mutex::new(PictureStore {
+                source,
+                cache: PictureCache::default(),
+            }),
+            max_bytes: limits.picture_bytes,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.names.keys()
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.names.contains_key(key)
+    }
+
+    /// Read a whole picture. `None` if it is missing, damaged or too large.
+    pub fn get(&self, key: &str) -> Option<Arc<[u8]>> {
+        self.read(key, usize::MAX, &mut 0)
+    }
+
+    /// Read a picture, or only its first `max` bytes if it is longer, adding
+    /// the bytes that had to be unpacked to `spent`. May give more than `max`
+    /// if the picture is in memory already.
+    pub fn read(&self, key: &str, max: usize, spent: &mut u64) -> Option<Arc<[u8]>> {
+        let picture = *self.names.get(key)?;
+        if picture.size > self.max_bytes as u64 {
+            return None;
+        }
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = store.cache.get(picture.position) {
+            return Some(cached);
+        }
+        let limit = max.min(self.max_bytes);
+        let mut bytes = Vec::new();
+        // One byte more shows whether the picture goes on.
+        let result = store.source.read(picture, limit as u64 + 1, &mut bytes);
+        *spent = spent.saturating_add(bytes.len() as u64);
+        result?;
+        if bytes.len() > limit {
+            bytes.truncate(limit);
+            return (max <= self.max_bytes).then(|| bytes.into());
+        }
+        let bytes: Arc<[u8]> = bytes.into();
+        store.cache.insert(picture.position, &bytes);
+        Some(bytes)
+    }
+}
+
+impl fmt::Debug for Assets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.names.keys()).finish()
+    }
+}
+
+/// Pictures held in memory, for tests.
+#[cfg(test)]
+impl FromIterator<(String, Vec<u8>)> for Assets {
+    fn from_iter<T: IntoIterator<Item = (String, Vec<u8>)>>(pictures: T) -> Self {
+        let mut names = HashMap::new();
+        let mut stored = Vec::new();
+        for (key, bytes) in pictures {
+            let picture = Picture {
+                position: stored.len() as u64,
+                size: bytes.len() as u64,
+            };
+            names.insert(key, picture);
+            stored.push(bytes);
+        }
+        Assets::new(names, Source::Memory(stored), &LIMITS)
+    }
 }
 
 #[derive(Debug)]
@@ -226,8 +408,6 @@ fn open_epub(path: &Path, limits: &Limits) -> Result<Book, BookError> {
         .map(|m| shorten(m.value.clone()))
         .filter(|v| !v.trim().is_empty());
 
-    let assets = read_images(&mut archive, &doc, limits)?;
-
     let mut chapters = Vec::new();
     let mut chapter_paths: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
@@ -249,7 +429,6 @@ fn open_epub(path: &Path, limits: &Limits) -> Result<Book, BookError> {
             match read_text(&mut archive, &item.path)? {
                 Some(content) => {
                     readable = true;
-                    check_markup(&content, Markup::Html)?;
                     content
                 }
                 None => UNREADABLE_SECTION.to_owned(),
@@ -282,6 +461,8 @@ fn open_epub(path: &Path, limits: &Limits) -> Result<Book, BookError> {
     if toc.is_empty() {
         toc = nav_toc(&mut archive, &doc, &index)?;
     }
+    let names = picture_names(&archive, &doc);
+    let assets = Assets::new(names, Source::Epub(archive.zip), limits);
 
     Ok(Book {
         title: shorten(title),
@@ -306,12 +487,8 @@ const HREF_ESCAPES: &AsciiSet = &CONTROLS
     .add(b'>')
     .add(b'?');
 
-/// The cover and every image, up to the limit on image bytes.
-fn read_images<R: Read + Seek>(
-    archive: &mut Archive<R>,
-    doc: &Package,
-    limits: &Limits,
-) -> Result<HashMap<String, Vec<u8>>, BookError> {
+/// The names of the cover and of every image that the archive holds.
+fn picture_names<R: Read + Seek>(archive: &Archive<R>, doc: &Package) -> HashMap<String, Picture> {
     let cover = doc.get_cover_id().and_then(|id| doc.resources.get(&id));
     let mut images: Vec<&PathBuf> = doc
         .resources
@@ -319,29 +496,19 @@ fn read_images<R: Read + Seek>(
         .filter(|item| item.mime.starts_with("image/"))
         .map(|item| &item.path)
         .collect();
-    // Keep the same images each time if they do not all fit.
+    // Keep the same one each time if two have the same name.
     images.sort();
 
-    let mut assets = HashMap::new();
-    let mut bytes_left = limits.image_bytes;
+    let mut names = HashMap::new();
     for path in cover.map(|item| &item.path).into_iter().chain(images) {
-        let key = archive_path(path);
-        if assets.contains_key(&key) || archive.declared_size(path) > bytes_left as u64 {
-            continue;
-        }
-        if let Some(bytes) = archive.read(path)?
-            && let Some(left) = bytes_left.checked_sub(bytes.len())
-        {
-            bytes_left = left;
-            assets.insert(key, bytes);
+        if let Some(picture) = archive.picture(path) {
+            names.entry(archive_path(path)).or_insert(picture);
         }
     }
-    if let Some(bytes) = cover.and_then(|item| assets.get(&archive_path(&item.path)))
-        && bytes.len() <= bytes_left
-    {
-        assets.insert("cover:__".to_owned(), bytes.clone());
+    if let Some(picture) = cover.and_then(|item| archive.picture(&item.path)) {
+        names.insert(COVER_KEY.to_owned(), picture);
     }
-    Ok(assets)
+    names
 }
 
 /// An EPUB archive that counts the bytes it really unpacks. The sizes in the
@@ -385,11 +552,14 @@ impl<R: Read + Seek> Archive<R> {
             .copied()
     }
 
-    /// The size in the file's headers, which is only a hint.
-    fn declared_size(&self, path: &Path) -> u64 {
-        self.position(path)
-            .and_then(|i| self.zip.by_index_data(i).ok())
-            .map_or(0, |entry| entry.size())
+    /// Where a picture is, without reading it.
+    fn picture(&self, path: &Path) -> Option<Picture> {
+        let position = self.position(path)?;
+        let entry = self.zip.by_index_data(position).ok()?;
+        Some(Picture {
+            position: position as u64,
+            size: entry.size(),
+        })
     }
 
     /// Unpack an entry. `None` if it is missing or damaged; an error if it
@@ -438,14 +608,20 @@ fn read_package<R: Read + Seek>(
 
     let container = read(CONTAINER)?
         .ok_or_else(|| BookError::Parse("the container file is missing or damaged".into()))?;
-    let root = root_file(&String::from_utf8_lossy(&container))
-        .filter(|root| Path::new(root).parent().is_some())
-        .ok_or_else(|| BookError::Parse("the package file is not named".into()))?;
+    let root = attribute(
+        &String::from_utf8_lossy(&container),
+        "rootfile",
+        "full-path",
+    )
+    .filter(|root| Path::new(root).parent().is_some())
+    .ok_or_else(|| BookError::Parse("the package file is not named".into()))?;
     if root.len() > MAX_PACKAGE_PATH {
         return Err(too_large());
     }
     let package = read(&root)?
         .ok_or_else(|| BookError::Parse("the package file is missing or damaged".into()))?;
+
+    let toc_id = attribute(&String::from_utf8_lossy(&package), "spine", "toc");
 
     let mut files = vec![(CONTAINER.to_owned(), container), (root, package)];
     let doc = parse_package(&files)?;
@@ -455,6 +631,8 @@ fn read_package<R: Read + Seek>(
         };
         let is_ncx = item.mime == "application/x-dtbncx+xml"
             || id == "ncx"
+            // Some books name their navigation document here instead.
+            || toc_id.as_ref() == Some(id) && !item.mime.contains("html")
             || path.to_ascii_lowercase().ends_with(".ncx");
         if !is_ncx || path.len() > MAX_PACKAGE_PATH || files.iter().any(|(name, _)| name == path) {
             continue;
@@ -482,17 +660,16 @@ fn parse_package(files: &[(String, Vec<u8>)]) -> Result<Package, BookError> {
     EpubDoc::from_reader(archive).map_err(|e| failed(&e))
 }
 
-/// The path of the package file, from the text of `container.xml`.
-fn root_file(container: &str) -> Option<String> {
-    let tag = Tags(container).find(|tag| {
-        tag.kind != TagKind::Close && tag.name.rsplit(':').next() == Some("rootfile")
-    })?;
+/// The value of an attribute of the first element with this name.
+fn attribute(xml: &str, element: &str, attribute: &str) -> Option<String> {
+    let tag = Tags(xml)
+        .find(|tag| tag.kind != TagKind::Close && tag.name.rsplit(':').next() == Some(element))?;
     let mut rest = &tag.text[tag.name.len()..];
     while let Some((name, after)) = rest.split_once('=') {
         let after = after.trim_start();
         let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''))?;
         let (value, after) = after[1..].split_once(quote)?;
-        if name.trim() == "full-path" {
+        if name.trim() == attribute {
             return Some(value.replace("&amp;", "&"));
         }
         rest = after;
@@ -523,20 +700,17 @@ enum Markup {
     /// A navigation document, which is read as HTML. HTML ignores the slash in
     /// `<div/>`, so such tags count as left open.
     Nav,
-    /// A chapter. Many books hold thousands of empty anchors, so those are not
-    /// counted, and the depth is only an estimate.
-    Html,
 }
 
-/// Refuse markup that is nested too deeply or, except in chapters, holds too
-/// many elements.
+/// Refuse markup that is nested too deeply or holds too many elements. Chapters
+/// are not checked: the converter in `render` has limits of its own.
 fn check_markup(text: &str, markup: Markup) -> Result<(), BookError> {
     let refused = |reason: &str| Err(BookError::Unsupported(reason.to_owned()));
     let max_depth = match markup {
         Markup::Package => MAX_PACKAGE_DEPTH,
-        Markup::Nav | Markup::Html => MAX_MARKUP_DEPTH,
+        Markup::Nav => MAX_MARKUP_DEPTH,
     };
-    let is_html = markup != Markup::Package;
+    let is_html = markup == Markup::Nav;
     // Each open element, with the size of the namespaces that apply inside it.
     let mut open: Vec<(&str, usize)> = Vec::new();
     let mut elements = 0;
@@ -571,14 +745,12 @@ fn check_markup(text: &str, markup: Markup) -> Result<(), BookError> {
                     in_scope += tag.text.len();
                 }
                 namespace_bytes += in_scope;
-                if markup != Markup::Html && elements > MAX_PACKAGE_ELEMENTS
-                    || markup == Markup::Package && namespace_bytes > MAX_NAMESPACE_BYTES
+                if elements > MAX_PACKAGE_ELEMENTS
+                    || !is_html && namespace_bytes > MAX_NAMESPACE_BYTES
                 {
                     return Err(too_large());
                 }
-                if tag.kind == TagKind::Empty && markup != Markup::Nav
-                    || is_html && is_void(tag.name)
-                {
+                if tag.kind == TagKind::Empty && !is_html || is_html && is_void(tag.name) {
                     continue;
                 }
                 if is_html
@@ -954,8 +1126,10 @@ fn text_content(node: &Handle) -> String {
 
 fn open_mobi(path: &Path, limits: &Limits) -> Result<Book, BookError> {
     let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(limits.total_bytes + 1).read_to_end(&mut bytes))
+    let file = File::open(path).map_err(|e| BookError::Io(e.to_string()))?;
+    (&file)
+        .take(limits.total_bytes + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| BookError::Io(e.to_string()))?;
     if bytes.len() as u64 > limits.total_bytes {
         return Err(too_large());
@@ -968,8 +1142,11 @@ fn open_mobi(path: &Path, limits: &Limits) -> Result<Book, BookError> {
         };
         return Err(BookError::Parse(reason));
     };
+    let offsets = record_offsets(&bytes).unwrap_or_default();
     drop(bytes);
     let mobi = mobi::Mobi::new(&patched).map_err(|e| BookError::Parse(e.to_string()))?;
+    // The crate keeps a copy of its own.
+    drop(patched);
 
     if !matches!(mobi.encryption(), mobi::headers::Encryption::No) {
         return Err(BookError::Unsupported(
@@ -986,35 +1163,27 @@ fn open_mobi(path: &Path, limits: &Limits) -> Result<Book, BookError> {
     // Markup counts every record from the first image record, starting at one,
     // so records that are not images still use up a number.
     let first_image = mobi.metadata.mobi.first_image_index as usize;
-    let mut assets = HashMap::new();
-    let mut first_key = None;
-    let mut bytes_left = limits.image_bytes;
-    for (offset, record) in mobi
-        .raw_records()
-        .records()
-        .iter()
-        .skip(first_image)
-        .enumerate()
-    {
+    let mut names = HashMap::new();
+    let mut first = None;
+    let records = mobi.raw_records();
+    // Patching keeps the records in order, so the file's own offsets apply.
+    let places = records.records().iter().zip(offsets.windows(2));
+    for (offset, (record, place)) in places.skip(first_image).enumerate() {
         if !looks_like_image(record.content) {
             continue;
         }
-        let Some(left) = bytes_left.checked_sub(record.content.len()) else {
-            continue;
+        let picture = Picture {
+            position: place[0] as u64,
+            size: (place[1] - place[0]) as u64,
         };
-        bytes_left = left;
-        let key = recindex_key(offset);
-        first_key.get_or_insert_with(|| key.clone());
-        assets.insert(key, record.content.to_vec());
+        first.get_or_insert(picture);
+        names.insert(recindex_key(offset), picture);
     }
-
     let cover = mobi_cover_offset(&mobi)
-        .and_then(|offset| assets.get(&recindex_key(offset)))
-        .or_else(|| assets.get(first_key.as_ref()?))
-        .filter(|bytes| bytes.len() <= bytes_left)
-        .cloned();
-    if let Some(bytes) = cover {
-        assets.insert("cover:__".to_owned(), bytes);
+        .and_then(|offset| names.get(&recindex_key(offset)).copied())
+        .or(first);
+    if let Some(picture) = cover {
+        names.insert(COVER_KEY.to_owned(), picture);
     }
 
     let title = {
@@ -1056,7 +1225,7 @@ fn open_mobi(path: &Path, limits: &Limits) -> Result<Book, BookError> {
         chapters,
         toc,
         chapter_paths,
-        assets,
+        assets: Assets::new(names, Source::Mobi(file), limits),
     })
 }
 
@@ -1412,6 +1581,21 @@ fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(raw.try_into().ok()?))
 }
 
+/// Where the record table starts in a MOBI file.
+const RECORD_TABLE: usize = 78;
+
+/// Where each record starts in a MOBI file, then where the last one ends. A
+/// record past the end of the file starts at its end.
+fn record_offsets(bytes: &[u8]) -> Option<Vec<usize>> {
+    let num = usize::from(be_u16(bytes, 76)?);
+    let mut offsets = Vec::with_capacity(num + 1);
+    for i in 0..num {
+        offsets.push((be_u32(bytes, RECORD_TABLE + i * 8)? as usize).min(bytes.len()));
+    }
+    offsets.push(bytes.len());
+    Some(offsets)
+}
+
 /// Rebuild a MOBI file in memory so `mobi-rs` reads it correctly. The file on
 /// disk is not touched. Returns `None` if the record table is unusable.
 ///
@@ -1424,15 +1608,11 @@ fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
 ///   checked and rewritten here. Records cut off by the end of the file are
 ///   shortened.
 pub fn patch_mobi_records(bytes: &[u8]) -> Option<Vec<u8>> {
-    const LIST: usize = 78;
+    const LIST: usize = RECORD_TABLE;
     let num = usize::from(be_u16(bytes, 76)?);
     let new_num = u16::try_from(num + 1).ok()?;
 
-    let mut offsets = Vec::with_capacity(num + 1);
-    for i in 0..num {
-        offsets.push((be_u32(bytes, LIST + i * 8)? as usize).min(bytes.len()));
-    }
-    offsets.push(bytes.len());
+    let offsets = record_offsets(bytes)?;
     if offsets[0] < LIST + num * 8 {
         return None;
     }
@@ -2200,22 +2380,79 @@ mod tests {
     }
 
     #[test]
-    fn images_past_the_limit_are_left_out() {
+    fn a_picture_past_the_limit_is_not_shown() {
         let image = "x".repeat(1_000);
         let files = [
             ("a.xhtml", PAGE),
             ("1.png", image.as_str()),
-            ("2.png", image.as_str()),
-            ("3.png", "small"),
+            ("2.png", "small"),
         ];
         let limits = Limits {
-            image_bytes: 1_500,
+            picture_bytes: 999,
+            // Pictures do not count towards opening the book.
+            total_bytes: 1_100,
             ..LIMITS
         };
         let book = open_listed(&files, &limits).unwrap();
-        let mut keys: Vec<&str> = book.assets.keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        assert_eq!(keys, ["OEBPS/1.png", "OEBPS/3.png"]);
+        assert_eq!(book.assets.len(), 2);
+        assert_eq!(book.assets.get("OEBPS/1.png"), None);
+        assert_eq!(
+            book.assets.get("OEBPS/2.png").as_deref(),
+            Some(&b"small"[..])
+        );
+    }
+
+    #[test]
+    fn pictures_can_be_read_in_part() {
+        let pictures = [("a".to_owned(), vec![7; 100])];
+        let assets: Assets = pictures.into_iter().collect();
+        let mut spent = 0;
+        assert_eq!(assets.read("a", 10, &mut spent).unwrap().len(), 10);
+        // The one byte more that shows there is a rest.
+        assert_eq!(spent, 11);
+        assert_eq!(assets.read("a", 100, &mut spent).unwrap().len(), 100);
+        assert_eq!(spent, 111);
+        // From memory now.
+        assert_eq!(assets.get("a").unwrap().len(), 100);
+        assets.read("a", 10, &mut spent).unwrap();
+        assert_eq!(spent, 111);
+        assert_eq!(assets.get("b"), None);
+    }
+
+    #[test]
+    fn a_wrong_declared_size_does_not_lift_the_limit() {
+        let limits = Limits {
+            picture_bytes: 50,
+            ..LIMITS
+        };
+        let picture = Picture {
+            position: 0,
+            size: 1,
+        };
+        let names = HashMap::from([("a".to_owned(), picture)]);
+        let assets = Assets::new(names, Source::Memory(vec![vec![7; 100]]), &limits);
+        let mut spent = 0;
+        assert_eq!(assets.read("a", usize::MAX, &mut spent), None);
+        assert_eq!(spent, 51);
+    }
+
+    #[test]
+    fn the_picture_cache_stays_within_its_budget() {
+        let mut cache = PictureCache::default();
+        let picture: Arc<[u8]> = vec![0; PICTURE_CACHE_BYTES / 4].into();
+        for position in 0..4 {
+            cache.insert(position, &picture);
+        }
+        // Used last, so the second one makes room.
+        assert!(cache.get(0).is_some());
+        cache.insert(4, &picture);
+        assert!(cache.bytes <= PICTURE_CACHE_BYTES);
+        let kept = [0, 1, 2, 3, 4].map(|position| cache.get(position).is_some());
+        assert_eq!(kept, [true, false, true, true, true]);
+
+        cache.insert(5, &vec![0; PICTURE_CACHE_BYTES + 1].into());
+        assert!(cache.get(5).is_none());
+        assert!(cache.get(0).is_some());
     }
 
     #[test]
@@ -2287,12 +2524,12 @@ mod tests {
     }
 
     #[test]
-    fn chapter_nesting_ignores_tags_html_leaves_open() {
-        let check = |text: String| check_markup(&text, Markup::Html);
+    fn nav_nesting_ignores_tags_html_leaves_open() {
+        let check = |text: String| check_markup(&text, Markup::Nav);
         assert!(check("<p>one<br>two<img src='a'>".repeat(5_000)).is_ok());
         assert!(check("<div><p>text</div>".repeat(5_000)).is_ok());
         assert!(check("1 < 2 ".repeat(5_000)).is_ok());
-        assert!(check("<a id='x'/>".repeat(5_000)).is_ok());
+        assert!(check("<a id='x'/>".repeat(5_000)).is_err());
         assert!(check("<div>".repeat(MAX_MARKUP_DEPTH + 1)).is_err());
     }
 

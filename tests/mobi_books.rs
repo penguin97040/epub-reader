@@ -122,8 +122,8 @@ fn record0(file: &[u8]) -> usize {
     u32::from_be_bytes(file[TABLE..TABLE + 4].try_into().unwrap()) as usize
 }
 
-fn asset<'a>(book: &'a Book, key: &str) -> Option<&'a [u8]> {
-    book.assets.get(key).map(Vec::as_slice)
+fn asset(book: &Book, key: &str) -> Option<Vec<u8>> {
+    book.assets.get(key).map(|bytes| bytes.to_vec())
 }
 
 fn image_records() -> Vec<Vec<u8>> {
@@ -137,10 +137,10 @@ fn images_are_keyed_by_position_from_the_first_image_record() {
         ..Fixture::default()
     }
     .open();
-    assert_eq!(asset(&book, "recindex:000001"), Some(PNG));
-    assert_eq!(asset(&book, "recindex:000002"), None);
-    assert_eq!(asset(&book, "recindex:000003"), Some(JPEG));
-    assert_eq!(asset(&book, "cover:__"), Some(PNG));
+    assert_eq!(asset(&book, "recindex:000001").as_deref(), Some(PNG));
+    assert_eq!(asset(&book, "recindex:000002").as_deref(), None);
+    assert_eq!(asset(&book, "recindex:000003").as_deref(), Some(JPEG));
+    assert_eq!(asset(&book, "cover:__").as_deref(), Some(PNG));
     assert_eq!(book.assets.len(), 3);
 }
 
@@ -153,10 +153,10 @@ fn index_records_between_images_use_up_a_number() {
         ..Fixture::default()
     }
     .open();
-    assert_eq!(asset(&book, "recindex:000001"), None);
-    assert_eq!(asset(&book, "recindex:000002"), Some(PNG));
-    assert_eq!(asset(&book, "recindex:000003"), Some(JPEG));
-    assert_eq!(asset(&book, "cover:__"), Some(PNG));
+    assert_eq!(asset(&book, "recindex:000001").as_deref(), None);
+    assert_eq!(asset(&book, "recindex:000002").as_deref(), Some(PNG));
+    assert_eq!(asset(&book, "recindex:000003").as_deref(), Some(JPEG));
+    assert_eq!(asset(&book, "cover:__").as_deref(), Some(PNG));
 }
 
 #[test]
@@ -168,7 +168,11 @@ fn cover_follows_the_metadata() {
             ..Fixture::default()
         }
         .open();
-        assert_eq!(asset(&book, "cover:__"), Some(expected), "{offset}");
+        assert_eq!(
+            asset(&book, "cover:__").as_deref(),
+            Some(expected),
+            "{offset}"
+        );
     }
 }
 
@@ -524,7 +528,7 @@ fn huffman_text_is_decoded() {
         }
         .open();
         assert_eq!(book.chapters[0].html, text, "split at {split}");
-        assert_eq!(asset(&book, "recindex:000003"), Some(JPEG));
+        assert_eq!(asset(&book, "recindex:000003").as_deref(), Some(JPEG));
     }
 
     let book = Fixture {

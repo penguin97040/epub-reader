@@ -15,7 +15,7 @@ use egui::{
     ViewportCommand,
 };
 
-use crate::book::{Book, TocNode};
+use crate::book::{Book, COVER_KEY, TocNode};
 use crate::render::{Align as HtmlAlign, Block, Inline, SpanStyle, parse_blocks};
 use crate::state::{Position, State, Typeface};
 use crate::theme;
@@ -33,8 +33,6 @@ const TOC_WIDTH: f32 = 190.0;
 const MIN_PAGE_WIDTH: f32 = 280.0;
 /// How close to the window edge the pointer must be to resize the window.
 const RESIZE_MARGIN: i8 = 5;
-/// The sidebar cover's key, as stored in the book's assets.
-const COVER_KEY: &str = "cover:__";
 /// Book images are scaled down to these limits before upload.
 const MAX_IMAGE_WIDTH: u32 = 1600;
 const MAX_IMAGE_SIDE: u32 = 8192;
@@ -44,8 +42,12 @@ const MAX_SOURCE_SIDE: u32 = 16_384;
 const MAX_DECODE_BYTES: u64 = 128 << 20;
 /// Room for a decoder's own needs, on top of the pixels.
 const DECODE_OVERHEAD: u64 = 8 << 20;
-/// Memory for reading only the size of a PNG, which may hold compressed extras.
-const PNG_HEADER_BYTES: u64 = 512 << 10;
+/// How much of a picture is read to find its size. The rest is read only if
+/// this is not enough.
+const IMAGE_START_BYTES: usize = 64 << 10;
+/// Once a frame has read this much of the book's pictures, others wait for the
+/// next frame.
+const FRAME_READ_BYTES: u64 = 256 << 20;
 /// Once a frame has decoded this much, other images wait for the next frame.
 const FRAME_DECODE_BYTES: u64 = 128 << 20;
 /// Most memory for the textures of a chapter's images.
@@ -108,6 +110,8 @@ struct DrawTally {
     tables: usize,
     /// Memory used by the images decoded so far.
     decoded: u64,
+    /// Bytes of pictures read from the book's file so far.
+    read: u64,
     /// The book's asset keys by file name, once an image has needed them.
     names: Option<HashMap<String, String>>,
     /// Where each id that links can point at was drawn, from the window's top.
@@ -344,41 +348,58 @@ impl ReaderApp {
     }
 
     /// The size an image's texture has or would have, without decoding it.
-    /// `None` means the image cannot be shown.
+    /// `None` means the image cannot be shown, or not this frame.
     fn image_size(&mut self, ctx: &Context, key: &str, tally: &mut DrawTally) -> Option<[u32; 2]> {
         if !self.textures.contains_key(key) {
-            let image = self.read_image_size(ctx, key, tally);
+            let image = self.read_image_size(ctx, key, tally)?;
             self.textures.insert(key.to_owned(), image);
         }
-        let mut image = self.textures.get(key);
-        if let Some(BookImage::Alias(stored)) = image {
-            image = self.textures.get(stored);
-        }
-        match image {
-            Some(BookImage::Known { size, .. }) => Some(*size),
-            _ => None,
-        }
+        let stored = match self.textures.get(key)? {
+            BookImage::Known { size, .. } => return Some(*size),
+            BookImage::Refused => return None,
+            BookImage::Alias(stored) => stored.clone(),
+        };
+        // An alias always leads to one of the book's assets, never to another.
+        self.image_size(ctx, &stored, tally)
     }
 
-    fn read_image_size(&mut self, ctx: &Context, key: &str, tally: &mut DrawTally) -> BookImage {
-        if let Some(bytes) = self.image_bytes(key) {
-            let max_side = ctx.input(|i| i.max_texture_side);
-            return match image_dimensions(&bytes) {
-                Some((width, height)) => BookImage::Known {
-                    size: texture_size(width, height, max_side).into(),
-                    texture: BookTexture::NotLoaded,
-                },
+    /// `None` if the frame has read enough already.
+    fn read_image_size(
+        &self,
+        ctx: &Context,
+        key: &str,
+        tally: &mut DrawTally,
+    ) -> Option<BookImage> {
+        if !self.has_image(key) {
+            // Share one entry between all the names that lead to the same asset.
+            return Some(match self.asset_with_same_name(key, tally) {
+                Some(stored) => BookImage::Alias(stored),
                 None => BookImage::Refused,
+            });
+        }
+        if tally.read >= FRAME_READ_BYTES {
+            ctx.request_repaint();
+            return None;
+        }
+        let mut size = None;
+        for max in [IMAGE_START_BYTES, usize::MAX] {
+            let Some(bytes) = self.image_bytes(key, max, tally) else {
+                break;
             };
-        }
-        // Share one entry between all the names that lead to the same asset.
-        match self.asset_with_same_name(key, tally) {
-            Some(stored) => {
-                self.image_size(ctx, &stored, tally);
-                BookImage::Alias(stored)
+            size = image_dimensions(&bytes);
+            // A shorter one was read whole.
+            if size.is_some() || bytes.len() < IMAGE_START_BYTES {
+                break;
             }
-            None => BookImage::Refused,
         }
+        let max_side = ctx.input(|i| i.max_texture_side);
+        Some(match size {
+            Some((width, height)) => BookImage::Known {
+                size: texture_size(width, height, max_side).into(),
+                texture: BookTexture::NotLoaded,
+            },
+            None => BookImage::Refused,
+        })
     }
 
     /// Get an image's texture, decoding it if need be. `image_size` must have
@@ -407,7 +428,7 @@ impl ReaderApp {
             BookTexture::Damaged => return None,
             BookTexture::NotLoaded => {}
         }
-        if tally.decoded >= FRAME_DECODE_BYTES {
+        if tally.decoded >= FRAME_DECODE_BYTES || tally.read >= FRAME_READ_BYTES {
             ctx.request_repaint();
             return None;
         }
@@ -415,7 +436,7 @@ impl ReaderApp {
             return None;
         }
         let picture = self
-            .image_bytes(key)
+            .image_bytes(key, usize::MAX, tally)
             .and_then(|bytes| decode_image(&bytes, size, &mut tally.decoded));
         let handle = picture.map(|picture| {
             // An embedded image's key can be megabytes long.
@@ -467,19 +488,25 @@ impl ReaderApp {
         true
     }
 
-    /// The file behind an image key: embedded in the key, or one of the
-    /// book's assets under exactly that name.
-    fn image_bytes(&self, key: &str) -> Option<Cow<'_, [u8]>> {
+    /// Whether an image key holds the file itself or is the exact name of one
+    /// of the book's assets.
+    fn has_image(&self, key: &str) -> bool {
+        key.starts_with("data:")
+            || matches!(&self.screen, Screen::Reader(reader)
+                if reader.book.assets.contains_key(key))
+    }
+
+    /// The file behind an image key, or at least its first `max` bytes.
+    fn image_bytes(&self, key: &str, max: usize, tally: &mut DrawTally) -> Option<Arc<[u8]>> {
         if let Some(rest) = key.strip_prefix("data:") {
             use base64::{Engine, engine::general_purpose::STANDARD};
             let (_, b64) = rest.split_once(',')?;
-            return STANDARD.decode(b64.trim()).ok().map(Cow::Owned);
+            return STANDARD.decode(b64.trim()).ok().map(Arc::from);
         }
         let Screen::Reader(reader) = &self.screen else {
             return None;
         };
-        let asset = reader.book.assets.get(key)?;
-        Some(Cow::Borrowed(asset.as_slice()))
+        reader.book.assets.read(key, max, &mut tally.read)
     }
 
     /// Key of an asset with the same file name in some other folder.
@@ -593,29 +620,164 @@ fn image_reader(bytes: &[u8], max_alloc: u64) -> Option<image::ImageReader<Curso
 }
 
 /// Read an image's size from its header. `None` if it is damaged or too large
-/// to decode.
+/// to decode. The start of the file is enough if the header is within it.
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     use image::ImageDecoder as _;
 
-    let is_png = image::guess_format(bytes).ok()? == image::ImageFormat::Png;
-    let max_alloc = if is_png {
-        PNG_HEADER_BYTES
-    } else {
-        MAX_DECODE_BYTES
+    // The PNG and JPEG decoders unpack or copy all the metadata first.
+    let (width, height, pixel_bytes) = match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Png => png_header(bytes)?,
+        image::ImageFormat::Jpeg => jpeg_header(bytes)?,
+        _ => {
+            let decoder = image_reader(bytes, MAX_DECODE_BYTES)?.into_decoder().ok()?;
+            let (width, height) = decoder.dimensions();
+            (width, height, decoder.color_type().bytes_per_pixel())
+        }
     };
-    let decoder = image_reader(bytes, max_alloc)?.into_decoder().ok()?;
-    let (width, height) = decoder.dimensions();
-    let largest = texture_bytes([width, height]).max(decoder.total_bytes());
-    (width > 0 && height > 0 && largest <= MAX_DECODE_BYTES).then_some((width, height))
+    let sides = 1..=MAX_SOURCE_SIDE;
+    if !sides.contains(&width) || !sides.contains(&height) {
+        return None;
+    }
+    let largest = u64::from(width) * u64::from(height) * u64::from(pixel_bytes.max(4));
+    (largest <= MAX_DECODE_BYTES).then_some((width, height))
+}
+
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// Width, height and decoded bytes per pixel, from the chunk that must come
+/// first in a PNG.
+fn png_header(bytes: &[u8]) -> Option<(u32, u32, u8)> {
+    let header = bytes
+        .strip_prefix(PNG_SIGNATURE)?
+        .strip_prefix(b"\0\0\0\x0DIHDR")?;
+    let (width, rest) = header.split_first_chunk()?;
+    let (height, rest) = rest.split_first_chunk()?;
+    let &[depth, colour, ..] = rest else {
+        return None;
+    };
+    let channels = match colour {
+        0 => 1,
+        4 => 2,
+        2 => 3,
+        // A palette is expanded, with transparency if it has any.
+        3 | 6 => 4,
+        _ => return None,
+    };
+    let pixel_bytes = if depth == 16 { channels * 2 } else { channels };
+    Some((
+        u32::from_be_bytes(*width),
+        u32::from_be_bytes(*height),
+        pixel_bytes,
+    ))
+}
+
+/// The segments before the pixels of a JPEG: the marker of each and where it
+/// is, from the marker to the end of its data. Reads damaged files the way the
+/// decoder does, passing over stray bytes. Stops at a segment that is cut off.
+fn jpeg_segments(bytes: &[u8]) -> impl Iterator<Item = (u8, Range<usize>)> {
+    const END: u8 = 0xD9;
+    const PIXELS: u8 = 0xDA;
+    let mut at = 2;
+    std::iter::from_fn(move || {
+        let is_marker = |pair: &[u8]| pair[0] == 0xFF && !matches!(pair[1], 0 | 0xFF);
+        let start = at + bytes.get(at..)?.windows(2).position(is_marker)?;
+        let marker = bytes[start + 1];
+        if matches!(marker, END | PIXELS) {
+            return None;
+        }
+        let (length, _) = bytes.get(start + 2..)?.split_first_chunk()?;
+        let end = start + 2 + usize::from(u16::from_be_bytes(*length)).max(2);
+        at = end;
+        (end <= bytes.len()).then_some((marker, start..end))
+    })
+}
+
+/// Width, height and decoded bytes per pixel, from a JPEG's frame header.
+fn jpeg_header(bytes: &[u8]) -> Option<(u32, u32, u8)> {
+    // The kinds the decoder can read.
+    let is_frame = |marker| matches!(marker, 0xC0..=0xC2);
+    let (_, frame) = jpeg_segments(bytes).find(|(marker, _)| is_frame(*marker))?;
+    // The marker, the length and the sample depth come before the size.
+    let &[h1, h2, w1, w2, ..] = bytes[frame].get(5..)? else {
+        return None;
+    };
+    let side = |high, low| u32::from(u16::from_be_bytes([high, low]));
+    Some((side(w1, w2), side(h1, h2), 3))
+}
+
+/// Remove the text, camera details and colour profiles from a PNG or JPEG.
+/// They are not used, but the decoders unpack or copy them, which would count
+/// against the memory allowed for the pixels, or not be counted at all.
+fn without_metadata(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let mut kept = Vec::new();
+    let mut found = false;
+    // Everything from here on is kept.
+    let mut rest = 0;
+    if bytes.starts_with(PNG_SIGNATURE) {
+        let mut at = PNG_SIGNATURE.len();
+        kept.push(0..at);
+        while let Some((length, name)) = bytes.get(at..).and_then(|b| b.split_first_chunk()) {
+            // The length does not count itself, the name or the checksum.
+            let end = at.saturating_add(u32::from_be_bytes(*length) as usize + 12);
+            let chunk = at..end.min(bytes.len());
+            at = chunk.end;
+            if [b"iCCP", b"eXIf", b"tEXt", b"zTXt", b"iTXt"]
+                .iter()
+                .any(|unwanted| name.starts_with(*unwanted))
+            {
+                found = true;
+            } else {
+                kept.push(chunk);
+            }
+        }
+        rest = at;
+    } else if bytes.starts_with(b"\xFF\xD8") {
+        rest = 2;
+        kept.push(0..rest);
+        for (marker, segment) in jpeg_segments(bytes) {
+            rest = segment.end;
+            // Exif and XMP, colour profiles, and Photoshop's own data.
+            if matches!(marker, 0xE1 | 0xE2 | 0xED) {
+                found = true;
+            } else {
+                kept.push(segment);
+            }
+        }
+    }
+    if !found {
+        return Cow::Borrowed(bytes);
+    }
+    kept.push(rest..bytes.len());
+    let mut out = Vec::with_capacity(bytes.len());
+    for range in kept {
+        out.extend_from_slice(&bytes[range]);
+    }
+    Cow::Owned(out)
+}
+
+/// Whether a WebP holds a lossy picture larger than the file says it is. The
+/// decoder makes room for that picture before it compares the two.
+fn has_oversized_frame(webp: &[u8], width: u32, height: u32) -> bool {
+    // The chunk's name and length, three bytes of flags, a fixed mark, the size.
+    webp.windows(18).any(|chunk| {
+        let side = |at| u32::from(u16::from_le_bytes([chunk[at], chunk[at + 1]]) & 0x3FFF);
+        chunk.starts_with(b"VP8 ")
+            && chunk[11..14] == [0x9D, 0x01, 0x2A]
+            && (side(14) > width || side(16) > height)
+    })
 }
 
 /// Decode an image and scale it to `size`, adding the memory it was allowed
 /// to `spent`.
 fn decode_image(bytes: &[u8], size: [u32; 2], spent: &mut u64) -> Option<ColorImage> {
     let (width, height) = image_dimensions(bytes)?;
+    if bytes.starts_with(b"RIFF") && has_oversized_frame(bytes, width, height) {
+        return None;
+    }
     let allowance = decode_allowance(width, height);
     *spent = spent.saturating_add(allowance);
-    let mut picture = image_reader(bytes, allowance)?.decode().ok()?;
+    let bytes = without_metadata(bytes);
+    let mut picture = image_reader(&bytes, allowance)?.decode().ok()?;
     if [picture.width(), picture.height()] != size {
         // The smoother filter works in 16 bytes a pixel, at the full width.
         picture = if u64::from(picture.width()) * u64::from(size[1]) * 16 <= MAX_DECODE_BYTES {
@@ -3629,7 +3791,7 @@ mod tests {
                 chapters: Vec::new(),
                 toc: Vec::new(),
                 chapter_paths: Vec::new(),
-                assets: HashMap::new(),
+                assets: std::iter::empty().collect(),
             },
             chapter: 0,
             show_toc: false,
@@ -4403,6 +4565,205 @@ mod painter_tests {
         assert!(matches!(app.textures["huge.png"], BookImage::Refused));
         assert!(!is_loaded(&app, "cut.png"));
         assert_eq!(first.bounds, second.bounds);
+    }
+
+    /// A PNG with these chunks put in before its pixels. The checksums are not
+    /// right, which only matters if a chunk is read.
+    fn png_with(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let plain = png(2, 2);
+        // The signature and the header chunk take 33 bytes.
+        let mut bytes = plain[..33].to_vec();
+        for (name, data) in chunks {
+            bytes.extend((data.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(*name);
+            bytes.extend_from_slice(data);
+            bytes.extend([0; 4]);
+        }
+        bytes.extend_from_slice(&plain[33..]);
+        bytes
+    }
+
+    fn encoded(format: image::ImageFormat) -> Vec<u8> {
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(20, 10)
+            .write_to(&mut bytes, format)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    fn decodes(bytes: &[u8], size: [u32; 2]) -> bool {
+        assert_eq!(image_dimensions(bytes), Some(size.into()));
+        decode_image(bytes, size, &mut 0).is_some()
+    }
+
+    #[test]
+    fn metadata_does_not_stop_a_png() {
+        let long = b"XML:com.adobe.xmp\0\0\0\0\0".repeat(200_000);
+        let text = &long[..300 << 10];
+        for chunks in [
+            vec![(b"iTXt", text)],
+            vec![(b"tEXt", &long), (b"eXIf", &long)],
+            vec![(b"iTXt", b"".as_slice()); 1_000],
+        ] {
+            let bytes = png_with(&chunks);
+            assert!(decodes(&bytes, [2, 2]));
+        }
+    }
+
+    #[test]
+    fn compressed_metadata_in_a_png_is_never_unpacked() {
+        // The pixels of a blank picture stand in for a profile: a few
+        // kilobytes that unpack to more than a tiny picture is allowed.
+        let mut blank = Cursor::new(Vec::new());
+        image::DynamicImage::new_luma8(4096, 4096)
+            .write_to(&mut blank, image::ImageFormat::Png)
+            .unwrap();
+        let mut profile = b"a\0\0".to_vec();
+        profile.extend_from_slice(&blank.get_ref()[41..]);
+        for name in [b"iCCP", b"zTXt", b"iTXt"] {
+            let bytes = png_with(&[(name, &profile), (name, &profile)]);
+            assert_eq!(without_metadata(&bytes), png(2, 2));
+            assert!(decodes(&bytes, [2, 2]));
+        }
+    }
+
+    #[test]
+    fn metadata_does_not_stop_a_jpeg() {
+        let plain = encoded(image::ImageFormat::Jpeg);
+        let segments = |marker: u8, start: &[u8], count: usize| {
+            let data = [start, &vec![0xFF; 65_533 - start.len()]].concat();
+            [&[0xFF, marker, 0xFF, 0xFF], data.as_slice()]
+                .concat()
+                .repeat(count)
+        };
+        for extra in [
+            segments(0xE2, b"ICC_PROFILE\0\x01\x0A", 10),
+            segments(0xE2, b"ICC_PROFILE\0\x01\x40", 64),
+            segments(0xE1, b"Exif\0\0", 20),
+            // Stray bytes and fill bytes between segments.
+            [
+                segments(0xED, b"Photoshop 3.0\0", 1),
+                b"\0\0\xFF\xFF".to_vec(),
+                segments(0xE1, b"Exif\0\0", 1),
+            ]
+            .concat(),
+        ] {
+            let bytes = [&plain[..2], &extra, &plain[2..]].concat();
+            assert!(decodes(&bytes, [20, 10]));
+            assert!(without_metadata(&bytes).len() <= plain.len() + 4);
+        }
+    }
+
+    /// The decoder looks at every part of an unfinished XMP packet again after
+    /// each segment, which would take minutes here.
+    #[test]
+    fn many_unfinished_parts_in_a_jpeg_are_quick() {
+        let plain = encoded(image::ImageFormat::Jpeg);
+        let mut part = b"\xFF\xE1\0\x4Bhttp://ns.adobe.com/xmp/extension/\0".to_vec();
+        part.extend([b'a'; 32]);
+        part.extend([0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 1]);
+        assert_eq!(part.len(), 0x4B + 4);
+        // The length counts itself but not the marker.
+        part[3] += 2;
+        let bytes = [&plain[..2], &part.repeat(100_000), &plain[2..]].concat();
+        let started = std::time::Instant::now();
+        assert!(decodes(&bytes, [20, 10]));
+        assert!(started.elapsed().as_secs() < 10);
+    }
+
+    #[test]
+    fn metadata_does_not_stop_a_gif_or_webp() {
+        let plain = encoded(image::ImageFormat::Gif);
+        // Comments, between the palette and the picture.
+        let mut comment = vec![0x21, 0xFE];
+        comment.extend([&[0xFF], [b'x'; 255].as_slice()].concat().repeat(4_000));
+        comment.push(0);
+        // The header takes 13 bytes, and the palette follows if there is one.
+        let flags = plain[10];
+        let palette = usize::from(flags >> 7) * (3 << ((flags & 7) + 1));
+        let bytes = [&plain[..13 + palette], &comment, &plain[13 + palette..]].concat();
+        assert!(decodes(&bytes, [20, 10]));
+
+        let plain = encoded(image::ImageFormat::WebP);
+        let chunk = |name: &[u8; 4], data: &[u8]| {
+            let length = (data.len() as u32).to_le_bytes();
+            [name.as_slice(), &length, data].concat()
+        };
+        let body = [
+            b"WEBP".to_vec(),
+            // Has a profile, camera details and XMP; the size less one.
+            chunk(b"VP8X", &[0x2C, 0, 0, 0, 19, 0, 0, 9, 0, 0]),
+            chunk(b"ICCP", &vec![1; 2 << 20]),
+            plain[12..].to_vec(),
+            chunk(b"EXIF", &vec![2; 2 << 20]),
+            chunk(b"XMP ", &vec![3; 2 << 20]),
+        ]
+        .concat();
+        assert!(decodes(&chunk(b"RIFF", &body), [20, 10]));
+    }
+
+    #[test]
+    fn a_webp_may_not_hold_a_larger_picture() {
+        let mut frame = b"VP8 \x0A\0\0\0\x10\0\0\x9D\x01\x2A\xFF\x3F\x01\0".to_vec();
+        assert!(has_oversized_frame(&frame, 16_382, 1));
+        assert!(!has_oversized_frame(&frame, 16_383, 1));
+        frame.splice(
+            0..0,
+            *b"RIFF\x24\0\0\0WEBPVP8X\x0A\0\0\0\0\0\0\0\x09\0\0\x09\0\0",
+        );
+        assert_eq!(image_dimensions(&frame), Some((10, 10)));
+        assert!(decode_image(&frame, [10, 10], &mut 0).is_none());
+    }
+
+    #[test]
+    fn a_damaged_header_has_no_size() {
+        for plain in [png(3, 2), encoded(image::ImageFormat::Jpeg)] {
+            for end in 0..plain.len() {
+                let _ = image_dimensions(&plain[..end]);
+                let _ = without_metadata(&plain[..end]);
+            }
+        }
+        let mut bytes = png(3, 2);
+        bytes[25] = 9;
+        assert_eq!(image_dimensions(&bytes), None);
+        bytes = png(3, 2);
+        bytes[11] = 12;
+        assert_eq!(image_dimensions(&bytes), None);
+        // Sixteen bits a channel: twice the memory of eight.
+        bytes = png_claiming(5000, 5000);
+        assert!(image_dimensions(&bytes).is_some());
+        bytes[24] = 16;
+        assert_eq!(image_dimensions(&bytes), None);
+    }
+
+    #[test]
+    fn only_the_start_of_an_image_is_read_for_its_size() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let mut long = png(30, 20);
+        long.resize(1 << 20, 0);
+        open_test_book(&mut app, vec![("a.png", long)]);
+        let mut tally = DrawTally::default();
+        assert_eq!(app.image_size(&ctx, "a.png", &mut tally), Some([30, 20]));
+        assert_eq!(tally.read, IMAGE_START_BYTES as u64 + 1);
+    }
+
+    #[test]
+    fn sizes_beyond_the_frame_allowance_wait_their_turn() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        open_test_book(&mut app, vec![("a.png", png(30, 20))]);
+        let mut full = DrawTally {
+            read: FRAME_READ_BYTES,
+            ..DrawTally::default()
+        };
+        for key in ["a.png", "x/a.png"] {
+            assert_eq!(app.image_size(&ctx, key, &mut full), None);
+        }
+        let mut tally = DrawTally::default();
+        for key in ["a.png", "x/a.png"] {
+            assert_eq!(app.image_size(&ctx, key, &mut tally), Some([30, 20]));
+        }
     }
 
     #[test]

@@ -213,7 +213,10 @@ fn opens_generated_epub() {
     assert_eq!(book.toc[0].label, "Chapter One");
     assert_eq!(book.toc[0].chapter, 0);
     assert_eq!(book.toc[1].chapter, 1);
-    assert!(book.assets.contains_key("OEBPS/images/pic.png"));
+    assert_eq!(
+        book.assets.get("OEBPS/images/pic.png").as_deref(),
+        Some(TINY_PNG)
+    );
     assert_eq!(book.chapter_paths[0], "OEBPS/text/ch1.xhtml");
 }
 
@@ -589,14 +592,130 @@ fn deeply_nested_files_are_refused() {
     let deep = "<a>".repeat(50_000);
     assert!(try_ncx("T", &format!("<ncx><navMap>{deep}")).is_err());
     assert!(try_ncx(&deep, "<ncx/>").is_err());
+}
 
-    let (manifest, spine) = chapter_items(&["ch1.xhtml"]);
-    let page = format!("<html><body>{}", "<div>".repeat(50_000));
+/// Open a book whose only chapter has this body, and convert the chapter.
+fn chapter_blocks(body: &str) -> String {
+    let page = format!("<html><body>{body}</body></html>");
+    let book = open_with_ncx(&["ch1.xhtml"], &[("ch1.xhtml", page.as_bytes())], "");
+    let blocks = epub_reader::render::parse_blocks(&book.chapters[0].html);
+    format!("{blocks:?}")
+}
+
+#[test]
+fn chapters_may_leave_out_end_tags() {
+    let rows: String = (0..1_100).map(|i| format!("<tr><td>text {i}.")).collect();
+    let items: String = (0..1_100).map(|i| format!("<li><p>text {i}.")).collect();
+    let crossed: String = (0..2_100)
+        .map(|i| format!("<b><i>text {i}.</b></i>"))
+        .collect();
+    for (body, count) in [
+        (format!("<table>{rows}</table>"), 1_100),
+        (format!("<ul>{items}</ul>"), 1_100),
+        (format!("<p>{crossed}</p>"), 2_100),
+    ] {
+        let blocks = chapter_blocks(&body);
+        for i in 0..count {
+            assert!(blocks.contains(&format!("text {i}.")), "{i} of {count}");
+        }
+    }
+}
+
+#[test]
+fn a_deeply_nested_chapter_does_not_stop_the_book() {
+    let started = std::time::Instant::now();
+    for tag in ["<div>", "<b>", "<table><tr><td>"] {
+        chapter_blocks(&format!("before{}", tag.repeat(20_000)));
+    }
+    assert!(started.elapsed().as_secs() < 20);
+}
+
+/// Open a one-page book whose spine names `toc.xml` as its contents.
+fn try_spine_toc(
+    media_type: &str,
+    toc: &str,
+) -> Result<epub_reader::book::Book, epub_reader::book::BookError> {
+    let (mut manifest, spine) = chapter_items(&["ch1.xhtml"]);
+    // `write_custom_epub` always writes `toc="ncx"`, so close the spine early.
+    manifest.push_str(&format!(
+        r#"<item id="contents" href="toc.xml" media-type="{media_type}"/></manifest>
+        <spine toc="contents">{spine}</spine><manifest>"#
+    ));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("book.epub");
-    let files = [("ch1.xhtml", page.as_bytes())];
-    write_custom_epub(&path, "2.0", "T", &manifest, &spine, &files);
-    assert!(epub_reader::book::open(&path).is_err());
+    let files = [("ch1.xhtml", PAGE), ("toc.xml", toc.as_bytes())];
+    write_custom_epub(&path, "2.0", "T", &manifest, "", &files);
+    epub_reader::book::open(&path)
+}
+
+#[test]
+fn contents_come_from_the_file_the_spine_names() {
+    let point = nav_point(1, "One", "ch1.xhtml", "");
+    let ncx = format!("<ncx><navMap>{point}</navMap></ncx>");
+    let book = try_spine_toc("text/xml", &ncx).expect("book opens");
+    assert_eq!(rows(&book.toc), [(0, "One", 0)]);
+
+    // Checked like any other NCX.
+    let deep = "<a>".repeat(50_000);
+    assert!(try_spine_toc("text/xml", &deep).is_err());
+    let entities = r#"<!DOCTYPE ncx [<!ENTITY a "<b>">]><ncx/>"#;
+    assert!(try_spine_toc("text/xml", entities).is_err());
+    // A page named there by mistake is not an NCX, and may be any HTML.
+    assert!(try_spine_toc("application/xhtml+xml", &deep).is_ok());
+}
+
+/// Write a one-page book with these pictures, the first of them its cover.
+fn write_picture_book(path: &Path, pictures: &[(&str, &[u8])]) {
+    let (mut manifest, spine) = chapter_items(&["ch1.xhtml"]);
+    let mut files = vec![("ch1.xhtml", PAGE)];
+    for (i, (name, bytes)) in pictures.iter().enumerate() {
+        let properties = if i == 0 { "cover-image" } else { "" };
+        manifest.push_str(&format!(
+            r#"<item id="p{i}" href="{name}" media-type="image/png" properties="{properties}"/>"#
+        ));
+        files.push((name, bytes));
+    }
+    write_custom_epub(path, "3.0", "T", &manifest, &spine, &files);
+}
+
+#[test]
+fn the_cover_leads_to_its_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_picture_book(&path, &[("b.png", TINY_PNG), ("a.png", b"other")]);
+    let book = epub_reader::book::open(&path).expect("book opens");
+    let mut keys: Vec<&String> = book.assets.keys().collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["OEBPS/a.png", "OEBPS/b.png", "cover:__"]);
+    let cover = book.assets.get(epub_reader::book::COVER_KEY);
+    assert_eq!(cover.as_deref(), Some(TINY_PNG));
+}
+
+#[test]
+fn pictures_fail_cleanly_when_the_file_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    let open = || {
+        write_picture_book(&path, &[("a.png", TINY_PNG), ("b.png", TINY_PNG)]);
+        epub_reader::book::open(&path).expect("book opens")
+    };
+    let length = {
+        open();
+        std::fs::metadata(&path).unwrap().len() as usize
+    };
+    for changed in [
+        Vec::new(),
+        vec![0; length],
+        vec![0xFF; length],
+        b"PK\x03\x04".repeat(length / 4),
+    ] {
+        let book = open();
+        assert!(book.assets.get("OEBPS/a.png").is_some());
+        std::fs::write(&path, changed).unwrap();
+        // The first is still in memory.
+        assert!(book.assets.get("OEBPS/a.png").is_some());
+        assert_eq!(book.assets.get("OEBPS/b.png"), None);
+    }
 }
 
 #[test]
