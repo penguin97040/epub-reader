@@ -1514,6 +1514,17 @@ impl ReaderApp {
                         );
                         ui.add_space(32.0);
                         ui.label(
+                            RichText::new("Licence")
+                                .font(theme::heading_font(18.0))
+                                .color(theme::TEXT),
+                        );
+                        ui.add_space(8.0);
+                        body_text(
+                            ui,
+                            "epub-reader is free software. You may share it and change it under the terms of the GNU General Public License, version 3 or any later version. It comes with no warranty. The full licence is in the LICENSE file that comes with the source code.",
+                        );
+                        ui.add_space(32.0);
+                        ui.label(
                             RichText::new("Fonts")
                                 .font(theme::heading_font(18.0))
                                 .color(theme::TEXT),

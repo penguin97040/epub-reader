@@ -25,7 +25,7 @@ Reads **EPUB**, **KEPUB** (Kobo EPUB) and **MOBI**.
 - Compact contents sidebar with cover and chapter jumps
 - Reading progress saved locally per book
 - Settings for typeface (Geist Sans or Geist Serif), UI scale, text size, line spacing and column width
-- Dark-only styling, with the NZ mark and font licence in Settings
+- Dark-only styling, with the NZ mark and licences in Settings
 - No console window on Windows
 
 ## Getting a build
@@ -55,3 +55,9 @@ On Linux the binary needs the usual GUI libraries (X11 or Wayland, libGL); every
 ## Privacy
 
 The app never makes network requests. The only files it writes are a small JSON store for recent books and reading positions, in your platform config directory (`epub-reader/`).
+
+## Licence
+
+epub-reader is free software under the [GNU General Public License](LICENSE), version 3 or any later version. It comes with no warranty.
+
+The Geist typefaces built into the app are under the SIL Open Font License 1.1; the text is in [`assets/fonts/OFL-Geist.txt`](assets/fonts/OFL-Geist.txt) and in the app under Settings → About & licences.
