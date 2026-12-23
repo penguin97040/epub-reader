@@ -112,22 +112,25 @@ enum LinkAction {
 
 impl ReaderApp {
     pub fn new(cc: &eframe::CreationContext<'_>, pending_path: Option<PathBuf>) -> Self {
-        cc.egui_ctx.set_fonts(theme::font_definitions());
-        cc.egui_ctx.set_visuals(theme::visuals());
+        Self::from_state(&cc.egui_ctx, State::load(), pending_path)
+    }
+
+    /// Build the app without a window, for tests and the snapshot example.
+    #[doc(hidden)]
+    pub fn from_state(ctx: &Context, state: State, pending_path: Option<PathBuf>) -> Self {
+        ctx.set_fonts(theme::font_definitions());
+        ctx.set_visuals(theme::visuals());
         // We own the zoom shortcuts so the chosen UI scale is saved with the
         // rest of the settings.
-        cc.egui_ctx
-            .options_mut(|options| options.zoom_with_keyboard = false);
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
 
-        let state = State::load();
-        cc.egui_ctx.set_zoom_factor(state.ui_scale);
+        ctx.set_zoom_factor(state.ui_scale);
         let icon = window_icon().map(|data| {
             let image = ColorImage::from_rgba_unmultiplied(
                 [data.width as usize, data.height as usize],
                 data.rgba.as_slice(),
             );
-            cc.egui_ctx
-                .load_texture("app-icon", image, TextureOptions::LINEAR)
+            ctx.load_texture("app-icon", image, TextureOptions::LINEAR)
         });
 
         Self {
@@ -345,6 +348,22 @@ fn first_press(events: &[egui::Event], wanted: Key) -> bool {
 
 impl eframe::App for ReaderApp {
     fn ui(&mut self, root: &mut Ui, frame: &mut eframe::Frame) {
+        self.draw_frame(root);
+        frame.set_traffic_lights_position(root.ctx(), Rangef::new(0.0, BAR_HEIGHT), 12.0);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_position();
+        self.state.save();
+    }
+}
+
+/// Hooks for running the interface without a window: the headless tests and
+/// the snapshot example.
+#[doc(hidden)]
+impl ReaderApp {
+    /// Handle input and draw the whole interface for one frame.
+    pub fn draw_frame(&mut self, root: &mut Ui) {
         let ctx = root.ctx().clone();
 
         self.handle_zoom_keys(&ctx);
@@ -373,12 +392,55 @@ impl eframe::App for ReaderApp {
         }
 
         self.settings_ui(&ctx, bar.settings_rect);
-        frame.set_traffic_lights_position(&ctx, Rangef::new(0.0, BAR_HEIGHT), 12.0);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    /// Open a book and show it, or return the message the reader would see.
+    pub fn try_open_book(&mut self, path: PathBuf, ctx: &Context) -> Result<(), String> {
+        self.error = None;
+        self.open_book(path, ctx);
+        self.error.clone().map_or(Ok(()), Err)
+    }
+
+    pub fn show_home(&mut self) {
+        self.go_home();
+    }
+
+    pub fn show_about(&mut self) {
         self.save_position();
-        self.state.save();
+        self.screen = Screen::About;
+    }
+
+    /// Show or hide the contents sidebar. Returns whether a book is open.
+    pub fn set_contents_open(&mut self, open: bool) -> bool {
+        let Screen::Reader(reader) = &mut self.screen else {
+            return false;
+        };
+        reader.show_toc = open;
+        true
+    }
+
+    pub fn set_settings_open(&mut self, open: bool) {
+        self.settings_open = open;
+    }
+
+    /// Show a chapter from its top. Returns whether the open book has it.
+    pub fn show_chapter(&mut self, chapter: usize) -> bool {
+        let known = matches!(&self.screen, Screen::Reader(reader)
+            if chapter < reader.book.chapters.len());
+        if known {
+            self.change_chapter(chapter);
+        }
+        known
+    }
+
+    /// Scroll the chapter to a fraction of its height, over the next two
+    /// frames. Returns whether a book is open.
+    pub fn scroll_to_fraction(&mut self, fraction: f32) -> bool {
+        let Screen::Reader(reader) = &mut self.screen else {
+            return false;
+        };
+        reader.restore = Some(sanitise_fraction(fraction));
+        true
     }
 }
 

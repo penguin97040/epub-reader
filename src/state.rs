@@ -52,6 +52,9 @@ pub struct State {
     pub typeface: Typeface,
     #[serde(default)]
     next_seq: u64,
+    /// File to save to instead of the usual one, set by `load_from_folder`.
+    #[serde(skip)]
+    file: Option<PathBuf>,
 }
 
 fn default_font_size() -> f32 {
@@ -88,6 +91,7 @@ impl Default for State {
             column_width: default_column_width(),
             typeface: Typeface::default(),
             next_seq: 0,
+            file: None,
         }
     }
 }
@@ -110,6 +114,16 @@ impl State {
         Self::path()
             .map(|path| Self::load_from(&path))
             .unwrap_or_default()
+    }
+
+    /// Load the state kept in `dir`, and save it back there, whatever the
+    /// environment says. For tests, which must not touch real settings.
+    #[doc(hidden)]
+    pub fn load_from_folder(dir: &Path) -> State {
+        let path = dir.join("state.json");
+        let mut state = Self::load_from(&path);
+        state.file = Some(path);
+        state
     }
 
     fn load_from(path: &Path) -> State {
@@ -145,7 +159,9 @@ impl State {
     }
 
     pub fn save(&self) {
-        let Some(path) = Self::path() else { return };
+        let Some(path) = self.file.clone().or_else(Self::path) else {
+            return;
+        };
         let _ = self.save_to(&path);
     }
 
