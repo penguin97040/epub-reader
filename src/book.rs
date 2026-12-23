@@ -5,10 +5,11 @@
 //! network.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use epub::doc::{EpubDoc, NavPoint};
@@ -18,6 +19,8 @@ use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use mobi::headers::{Compression, ExthRecord, TextEncoding};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use zip::ZipArchive;
+
+use crate::render::MAX_ID_LEN;
 
 /// Deepest level of the contents list that is kept.
 const MAX_TOC_DEPTH: usize = 32;
@@ -39,6 +42,8 @@ const MAX_NAMESPACE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PACKAGE_PATH: usize = 512;
 /// Deepest nesting allowed in a chapter or a navigation document.
 const MAX_MARKUP_DEPTH: usize = 2_000;
+/// Most places in a MOBI book that its links can lead to.
+const MAX_MOBI_TARGETS: usize = 20_000;
 /// Stack for the loader thread.
 const LOADER_STACK: usize = 64 * 1024 * 1024;
 
@@ -103,6 +108,8 @@ pub struct Chapter {
 pub struct TocNode {
     pub label: String,
     pub chapter: usize,
+    /// The id of the place in the chapter it points at, if not the top.
+    pub fragment: Option<String>,
     pub children: Vec<TocNode>,
 }
 
@@ -115,6 +122,7 @@ pub struct Book {
     pub chapters: Vec<Chapter>,
     pub toc: Vec<TocNode>,
     /// Normalised archive path of each chapter, for resolving internal links.
+    /// A MOBI book has no such files, so its sections get made-up names.
     pub chapter_paths: Vec<String>,
     /// Asset bytes keyed by normalised path (EPUB) or `recindex:NNNNNN` (MOBI).
     pub assets: HashMap<String, Vec<u8>>,
@@ -745,24 +753,32 @@ fn flatten_toc(
 
         let raw = point.content.to_string_lossy();
         let without_frag = raw.split('#').next().unwrap_or_default();
-        let chapter = index.find(&archive_path(Path::new(without_frag)));
+        let target = index
+            .find(&archive_path(Path::new(without_frag)))
+            .map(|chapter| (chapter, fragment(&raw)));
         let children = if depth < MAX_TOC_DEPTH {
             flatten_toc(&point.children, index, depth + 1, entries_left)
         } else {
             Vec::new()
         };
-        out.extend(toc_node(point.label.trim().to_owned(), chapter, children));
+        out.extend(toc_node(point.label.trim().to_owned(), target, children));
     }
     out
 }
 
 /// An entry that does not resolve itself (such as a "Part" heading) points at
 /// its first resolvable descendant, and is dropped only if there is none.
-fn toc_node(label: String, chapter: Option<usize>, children: Vec<TocNode>) -> Option<TocNode> {
-    let chapter = chapter.or_else(|| children.first().map(|c| c.chapter))?;
+fn toc_node(
+    label: String,
+    target: Option<(usize, Option<String>)>,
+    children: Vec<TocNode>,
+) -> Option<TocNode> {
+    let (chapter, fragment) =
+        target.or_else(|| children.first().map(|c| (c.chapter, c.fragment.clone())))?;
     Some(TocNode {
         label: shorten(label),
         chapter,
+        fragment,
         children,
     })
 }
@@ -892,7 +908,7 @@ fn nav_list(
         *entries_left -= 1;
 
         let link = child_element(item, "a");
-        let chapter = link.as_ref().and_then(|a| {
+        let target = link.as_ref().and_then(|a| {
             let NodeData::Element { attrs, .. } = &a.data else {
                 return None;
             };
@@ -906,7 +922,7 @@ fn nav_list(
             } else {
                 resolve_href(&parent_dir(nav_path), href)
             };
-            index.find(&key)
+            Some((index.find(&key)?, fragment(href)))
         });
         let label = link
             .or_else(|| child_element(item, "span"))
@@ -918,7 +934,7 @@ fn nav_list(
             }
             _ => Vec::new(),
         };
-        out.extend(toc_node(label, chapter, children));
+        out.extend(toc_node(label, target, children));
     }
     out
 }
@@ -1024,12 +1040,13 @@ fn open_mobi(path: &Path, limits: &Limits) -> Result<Book, BookError> {
             Some(TocNode {
                 label,
                 chapter: i,
+                fragment: None,
                 children: Vec::new(),
             })
         })
         .collect();
 
-    let chapter_paths: Vec<String> = Vec::new();
+    let chapter_paths = (0..chapters.len()).map(mobi_section_name).collect();
 
     Ok(Book {
         title: shorten(title),
@@ -1077,6 +1094,7 @@ fn mobi_text(mobi: &mobi::Mobi, limits: &Limits) -> Result<String, BookError> {
         .map(|record| record.content);
     let bytes = join_text_records(records, compressed, limits.text_bytes)
         .ok_or_else(|| BookError::Unsupported("this book holds too much text".to_owned()))?;
+    let bytes = anchor_mobi_links(bytes, limits.chapters);
     Ok(match mobi.text_encoding() {
         TextEncoding::CP1252 => decode_windows_1252(&bytes),
         TextEncoding::UTF8 | TextEncoding::Unknown(_) => {
@@ -1317,19 +1335,131 @@ fn strip_record_preamble(html: &str) -> &str {
     }
 }
 
+/// The next tag at or after `from`, from its opening bracket to the end of its
+/// closing one, or to the end of the text if that is missing.
+fn next_tag(text: &[u8], from: usize) -> Option<Range<usize>> {
+    let starts_tag = |pair: &[u8]| {
+        pair[0] == b'<' && (pair[1].is_ascii_alphabetic() || matches!(pair[1], b'/' | b'!' | b'?'))
+    };
+    let start = from + text.get(from..)?.windows(2).position(starts_tag)?;
+    let end = text[start..]
+        .iter()
+        .position(|&byte| byte == b'>')
+        .map_or(text.len(), |i| start + i + 1);
+    Some(start..end)
+}
+
+fn is_page_break(tag: &[u8]) -> bool {
+    const START: &[u8] = b"<mbp:pagebreak";
+    tag.get(..START.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(START))
+}
+
+/// Find the `filepos` attribute of a link's tag: where it is, and the position
+/// it names.
+fn filepos_attribute(tag: &[u8]) -> Option<(Range<usize>, usize)> {
+    const NAME: &[u8] = b"filepos=";
+    if !matches!(tag, [b'<', b'a' | b'A', space, ..] if space.is_ascii_whitespace()) {
+        return None;
+    }
+    let start = 1 + tag
+        .windows(NAME.len() + 1)
+        .position(|part| part[0].is_ascii_whitespace() && part[1..].eq_ignore_ascii_case(NAME))?;
+    let mut value = start + NAME.len();
+    let quote = tag.get(value).filter(|b| matches!(b, b'"' | b'\''));
+    value += usize::from(quote.is_some());
+    let digits = tag[value..].iter().take_while(|b| b.is_ascii_digit());
+    let mut end = value + digits.count();
+    let position = std::str::from_utf8(&tag[value..end]).ok()?.parse().ok()?;
+    if quote.is_some() && tag.get(end) == quote {
+        end += 1;
+    }
+    Some((start..end, position))
+}
+
+/// The name that links use for a section of a MOBI book.
+fn mobi_section_name(chapter: usize) -> String {
+    format!("section-{}", chapter + 1)
+}
+
+/// MOBI links name a byte offset in the whole text: `<a filepos=0000012345>`.
+/// Put an element with an id at each of those places, and turn the links into
+/// `href="section-2#filepos12345"`. This is done before the text is decoded,
+/// which can change the offsets.
+fn anchor_mobi_links(text: Vec<u8>, max_chapters: usize) -> Vec<u8> {
+    let mut targets = BTreeSet::new();
+    let mut breaks = Vec::new();
+    let mut at = 0;
+    while let Some(tag) = next_tag(&text, at) {
+        at = tag.end;
+        if is_page_break(&text[tag.clone()]) {
+            // The same ones as `split_mobi_chapters` uses.
+            if breaks.len() + 1 < max_chapters {
+                breaks.push(tag.start);
+            }
+        } else if let Some((_, target)) = filepos_attribute(&text[tag])
+            && target < text.len()
+            && targets.len() < MAX_MOBI_TARGETS
+        {
+            targets.insert(target);
+        }
+    }
+    if targets.is_empty() {
+        return text;
+    }
+
+    let mut out = Vec::with_capacity(text.len() + text.len() / 8);
+    let mut copied = 0;
+    let mut waiting = targets.iter().copied().peekable();
+    at = 0;
+    loop {
+        // After the last tag, an empty range stands for the end of the text.
+        let tag = next_tag(&text, at).unwrap_or(text.len()..text.len());
+        while let Some(target) = waiting.next_if(|&target| target < tag.end) {
+            // Never inside a tag, nor inside a UTF-8 character.
+            let mut place = target.min(tag.start);
+            if target >= tag.start && is_page_break(&text[tag.clone()]) {
+                place = tag.end;
+            }
+            while place > copied && text.get(place).is_some_and(|byte| byte & 0xC0 == 0x80) {
+                place -= 1;
+            }
+            out.extend_from_slice(&text[copied..place]);
+            copied = place;
+            out.extend_from_slice(format!("<span id=\"filepos{target}\"></span>").as_bytes());
+        }
+        if tag.is_empty() {
+            break;
+        }
+        if let Some((attribute, target)) = filepos_attribute(&text[tag.clone()])
+            && targets.contains(&target)
+        {
+            out.extend_from_slice(&text[copied..tag.start + attribute.start]);
+            copied = tag.start + attribute.end;
+            let section = mobi_section_name(breaks.partition_point(|&start| start <= target));
+            out.extend_from_slice(format!("href=\"{section}#filepos{target}\"").as_bytes());
+        }
+        at = tag.end;
+    }
+    out.extend_from_slice(&text[copied..]);
+    out
+}
+
 /// Classic MOBI marks section breaks with `<mbp:pagebreak/>`; each section
 /// becomes a chapter so the contents list and progress stay useful. Past `max`
 /// chapters, the rest of the text stays together in the last one.
 fn split_mobi_chapters(html: &str, max: usize) -> Vec<Chapter> {
-    let lower = html.to_ascii_lowercase();
     let mut chapters = Vec::new();
     let mut start = 0;
+    let mut at = 0;
     while chapters.len() + 1 < max
-        && let Some(found) = lower[start..].find("<mbp:pagebreak")
+        && let Some(tag) = next_tag(html.as_bytes(), at)
     {
-        let pos = start + found;
-        chapters.push(mobi_chapter(&html[start..pos]));
-        start = html[pos..].find('>').map_or(html.len(), |i| pos + i + 1);
+        at = tag.end;
+        if is_page_break(&html.as_bytes()[tag.clone()]) {
+            chapters.push(mobi_chapter(&html[start..tag.start]));
+            start = tag.end;
+        }
     }
     chapters.push(mobi_chapter(&html[start..]));
     // Drop trailing sections with no visible text, but keep at least one.
@@ -1471,6 +1601,15 @@ pub fn resolve_href(base: &str, href: &str) -> String {
         format!("{base}/{decoded}")
     };
     normalise_path(&joined)
+}
+
+/// The id after the `#` in a link, percent-decoded.
+pub fn fragment(href: &str) -> Option<String> {
+    let (_, id) = href.split_once('#')?;
+    let id = percent_decode_str(id).decode_utf8_lossy();
+    (1..=MAX_ID_LEN)
+        .contains(&id.len())
+        .then(|| id.into_owned())
 }
 
 fn file_stem(path: &Path) -> Option<String> {
@@ -1935,5 +2074,102 @@ mod tests {
         let chapters = split_mobi_chapters("a<mbp:pagebreak/>b<mbp:pagebreak/>c", 2);
         assert_eq!(chapters.len(), 2);
         assert_eq!(chapters[1].html, "b<mbp:pagebreak/>c");
+    }
+
+    #[test]
+    fn fragments_are_decoded_and_limited() {
+        assert_eq!(fragment("a.xhtml#n%C4%81"), Some("nā".to_owned()));
+        assert_eq!(fragment("#a#b"), Some("a#b".to_owned()));
+        for href in ["a.xhtml", "a.xhtml#", ""] {
+            assert_eq!(fragment(href), None);
+        }
+        assert!(fragment(&format!("#{}", "x".repeat(MAX_ID_LEN))).is_some());
+        assert_eq!(fragment(&format!("#{}", "x".repeat(MAX_ID_LEN + 1))), None);
+    }
+
+    fn anchored(text: &[u8], max_chapters: usize) -> String {
+        let out = anchor_mobi_links(text.to_vec(), max_chapters);
+        String::from_utf8(out).expect("characters stay whole")
+    }
+
+    #[test]
+    fn mobi_positions_become_anchors() {
+        let span = |target| format!("<span id=\"filepos{target}\"></span>");
+        for (target, before, after) in [
+            // At a tag, inside it, in the text and inside a character.
+            (20, "", "<p>aoāo</p>"),
+            (22, "", "<p>aoāo</p>"),
+            (24, "<p>a", "oāo</p>"),
+            (26, "<p>ao", "āo</p>"),
+            (28, "<p>aoāo", "</p>"),
+        ] {
+            let text = format!("<a filepos={target:03}>x</a><p>aoāo</p>");
+            let link = format!("<a href=\"section-1#filepos{target}\">x</a>");
+            let expected = format!("{link}{before}{}{after}", span(target));
+            assert_eq!(anchored(text.as_bytes(), 9), expected);
+        }
+
+        // Quoted, in capitals, repeated, and at the start of the text.
+        let text = "<p><A class=x FILEPOS=\"0\">x</A><a filepos='000' id=y>y</a>";
+        let expected = format!(
+            "{}<p><A class=x href=\"section-1#filepos0\">x</A><a href=\"section-1#filepos0\" id=y>y</a>",
+            span(0)
+        );
+        assert_eq!(anchored(text.as_bytes(), 9), expected);
+    }
+
+    #[test]
+    fn mobi_positions_that_make_no_sense_are_left_alone() {
+        for text in [
+            "<a filepos=9999>x</a>",
+            "<a filepos=>x</a>",
+            "<a filepos=99999999999999999999999>x</a>",
+            "<a filepos=-1>x</a>",
+            "<b filepos=0>x</b>",
+            "<a xfilepos=0>x</a>",
+            "filepos=0 < 1",
+            "<a",
+            "<",
+            "",
+        ] {
+            assert_eq!(anchored(text.as_bytes(), 9), text);
+        }
+        // Unfinished markup must not panic, wherever it stops.
+        let text = b"<a filepos='3'>x</a>\xC4\x81<mbp:pagebreak/>\x80<a filepos=\"21\" ";
+        for end in 0..text.len() {
+            let _ = anchor_mobi_links(text[..end].to_vec(), 2);
+        }
+    }
+
+    #[test]
+    fn mobi_links_name_the_section_of_their_target() {
+        let text =
+            "<a filepos=060><a filepos=077><a filepos=062>a<mbp:pagebreak/>b<mbp:pagebreak/>c";
+        assert_eq!(text.find(">b<"), Some(61));
+        for (max, sections) in [(9, [2, 3, 2]), (2, [2, 2, 2]), (1, [1, 1, 1])] {
+            let html = anchored(text.as_bytes(), max);
+            let chapters = split_mobi_chapters(&html, max);
+            for (section, target) in sections.into_iter().zip([60, 77, 62]) {
+                assert!(html.contains(&format!("\"section-{section}#filepos{target}\"")));
+                let id = format!("id=\"filepos{target}\"");
+                assert!(chapters[section - 1].html.contains(&id), "{max} {target}");
+            }
+        }
+    }
+
+    #[test]
+    fn mobi_positions_are_limited_and_quick() {
+        let links: String = (0..MAX_MOBI_TARGETS + 50)
+            .map(|i| format!("<a filepos={i:010}>x</a>"))
+            .collect();
+        let html = anchored(links.as_bytes(), 9);
+        assert_eq!(html.matches("<span id=").count(), MAX_MOBI_TARGETS);
+        assert_eq!(html.matches("href=").count(), MAX_MOBI_TARGETS);
+
+        // Quadratic work on inputs of this size would take minutes.
+        for unit in ["<", "<a ", "<a filepos=", "<a filepos=9>", "\u{81}"] {
+            let text = format!("<a filepos=90000>{}", unit.repeat(500_000));
+            let _ = anchor_mobi_links(text.into_bytes(), 9);
+        }
     }
 }

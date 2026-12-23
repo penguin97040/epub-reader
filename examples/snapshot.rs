@@ -25,7 +25,7 @@ use image::{ImageFormat, Rgb, RgbImage};
 const USAGE: &str = "usage: snapshot --out <file.png> --config-dir <dir> \
 [--size <W>x<H>] [--scale <pixels per point>] [--book <file>] [--typeface sans|serif] \
 [--screen home|reader|about] [--contents] [--settings] [--chapter <n>] \
-[--scroll <0..1>] [--frames <n>]";
+[--scroll <0..1>] [--link <href>] [--frames <n>]";
 
 /// Longest side of the picture, and of any texture, in pixels.
 const MAX_SIDE: usize = 8192;
@@ -52,6 +52,8 @@ struct Options {
     settings: bool,
     chapter: Option<usize>,
     scroll: Option<f32>,
+    /// A link to another place in the book, followed before drawing.
+    link: Option<String>,
     frames: usize,
 }
 
@@ -81,6 +83,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Options, St
     let mut settings = false;
     let mut chapter = None;
     let mut scroll = None;
+    let mut link = None;
     let mut frames = 6;
 
     while let Some(arg) = args.next() {
@@ -95,7 +98,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Options, St
                 continue;
             }
             "--out" | "--config-dir" | "--size" | "--scale" | "--book" | "--typeface"
-            | "--screen" | "--chapter" | "--scroll" | "--frames" => {}
+            | "--screen" | "--chapter" | "--scroll" | "--link" | "--frames" => {}
             _ => return Err(format!("unknown option: {name}\n{USAGE}")),
         }
         let value = args
@@ -140,6 +143,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Options, St
                         .ok_or_else(invalid)?,
                 );
             }
+            "--link" => link = Some(text),
             _ => {
                 frames = text
                     .parse()
@@ -158,9 +162,10 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Options, St
     if screen == Screen::Reader && book.is_none() {
         return Err(format!("the reader screen needs --book\n{USAGE}"));
     }
-    if screen != Screen::Reader && (contents || chapter.is_some() || scroll.is_some()) {
+    let needs_reader = contents || chapter.is_some() || scroll.is_some() || link.is_some();
+    if screen != Screen::Reader && needs_reader {
         return Err(format!(
-            "--contents, --chapter and --scroll need the reader screen\n{USAGE}"
+            "--contents, --chapter, --scroll and --link need the reader screen\n{USAGE}"
         ));
     }
     Ok(Options {
@@ -175,6 +180,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Options, St
         settings,
         chapter,
         scroll,
+        link,
         frames,
     })
 }
@@ -260,6 +266,11 @@ fn prepare(app: &mut ReaderApp, ctx: &Context, options: &Options) -> Result<(), 
     }
     if let Some(fraction) = options.scroll {
         app.scroll_to_fraction(fraction);
+    }
+    if let Some(link) = &options.link
+        && !app.follow_link(link)
+    {
+        return Err(format!("the book has no chapter for {link}"));
     }
     app.set_settings_open(options.settings);
     Ok(())

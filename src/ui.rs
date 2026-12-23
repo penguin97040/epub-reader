@@ -56,6 +56,12 @@ const MAX_TOC_LABEL: usize = 300;
 const MAX_LINK_LABEL: usize = 300;
 /// Longest link passed to the operating system, in bytes.
 const MAX_LINK_BYTES: usize = 2048;
+/// Space above the first line of a chapter.
+const CHAPTER_TOP: f32 = 32.0;
+/// Space left above the place a link leads to.
+const ANCHOR_MARGIN: f32 = 10.0;
+/// Most places kept to go back to after following links.
+const MAX_HISTORY: usize = 16;
 
 pub struct ReaderApp {
     pub state: State,
@@ -102,6 +108,8 @@ struct DrawTally {
     decoded: u64,
     /// The book's asset keys by file name, once an image has needed them.
     names: Option<HashMap<String, String>>,
+    /// Where each id that links can point at was drawn, from the window's top.
+    anchors: HashMap<Arc<str>, f32>,
 }
 
 enum Screen {
@@ -116,7 +124,13 @@ struct ReaderState {
     show_toc: bool,
     fraction: f32,
     restore: Option<f32>,
+    /// The id to restore to instead, if the chapter turns out to have it.
+    anchor: Option<String>,
     pending_offset: Option<f32>,
+    /// Chapters and fractions that links were followed from, oldest first.
+    history: Vec<(usize, f32)>,
+    /// The contents entry being read, counting them in the order drawn.
+    entry: Option<usize>,
     /// Taken from the book, so drawing can share it without copying the tree.
     toc: Arc<Vec<TocNode>>,
     /// The preferences the chapter was last laid out with.
@@ -245,9 +259,12 @@ impl ReaderApp {
                     chapter,
                     fraction,
                     restore: Some(fraction),
+                    anchor: None,
                     book,
                     show_toc: false,
                     pending_offset: None,
+                    history: Vec::new(),
+                    entry: current_entry(&toc, chapter, 0.0, |_| None),
                     toc,
                     prefs: LayoutPrefs::of(&self.state),
                 }));
@@ -484,12 +501,36 @@ impl ReaderApp {
     fn change_chapter(&mut self, chapter: usize) {
         self.save_position();
         if let Screen::Reader(reader) = &mut self.screen {
-            reader.chapter = chapter;
             reader.fraction = 0.0;
             reader.restore = Some(0.0);
+            reader.anchor = None;
             reader.pending_offset = None;
-            // Free the old chapter's images; the sidebar still needs the cover.
-            self.textures.retain(|key, _| key == COVER_KEY);
+            if reader.chapter != chapter {
+                reader.chapter = chapter;
+                reader.entry = current_entry(&reader.toc, chapter, 0.0, |_| None);
+                // Free the old chapter's images; the sidebar still needs the cover.
+                self.textures.retain(|key, _| key == COVER_KEY);
+            }
+        }
+    }
+
+    /// Show the place in a chapter that has this id, or the chapter's top if
+    /// there is none.
+    fn go_to(&mut self, chapter: usize, anchor: Option<String>) {
+        self.change_chapter(chapter);
+        if let Screen::Reader(reader) = &mut self.screen {
+            reader.anchor = anchor;
+        }
+    }
+
+    /// Return to where the last link was followed.
+    fn go_back(&mut self) {
+        let Screen::Reader(reader) = &mut self.screen else {
+            return;
+        };
+        if let Some((chapter, fraction)) = reader.history.pop() {
+            self.change_chapter(chapter);
+            self.scroll_to_fraction(fraction);
         }
     }
 }
@@ -708,6 +749,31 @@ impl ReaderApp {
             return false;
         };
         reader.restore = Some(sanitise_fraction(fraction));
+        reader.anchor = None;
+        true
+    }
+
+    /// Follow a link to another place in the book, over the next two frames.
+    /// Returns whether the book has the chapter it names.
+    pub fn follow_link(&mut self, href: &str) -> bool {
+        let Screen::Reader(reader) = &mut self.screen else {
+            return false;
+        };
+        let target = if href.starts_with('#') {
+            Some(reader.chapter)
+        } else {
+            let chapter = reader.book.chapters.get(reader.chapter);
+            let base = chapter.map(|c| c.base.as_str()).unwrap_or_default();
+            find_chapter(&reader.book, base, href)
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        if reader.history.len() >= MAX_HISTORY {
+            reader.history.remove(0);
+        }
+        reader.history.push((reader.chapter, reader.fraction));
+        self.go_to(target, crate::book::fragment(href));
         true
     }
 }
@@ -746,12 +812,16 @@ impl ReaderApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
-        let (open, contents, settings) = ctx.input(|i| {
+        let (open, contents, settings, back) = ctx.input(|i| {
             let command = i.modifiers.command;
+            // The side button that browsers use to go back.
+            let back = i.pointer.button_pressed(PointerButton::Extra1);
+            let alt_only = i.modifiers.alt && !i.modifiers.ctrl && !command;
             (
                 command && i.key_pressed(Key::O),
                 command && first_press(&i.events, Key::B),
                 command && first_press(&i.events, Key::Comma),
+                back || alt_only && first_press(&i.events, Key::ArrowLeft),
             )
         });
 
@@ -763,6 +833,9 @@ impl ReaderApp {
         }
         if settings {
             self.settings_open = !self.settings_open;
+        }
+        if back {
+            self.go_back();
         }
     }
 
@@ -1398,7 +1471,7 @@ impl ReaderApp {
 
     fn reader_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        let mut toc_jump: Option<usize> = None;
+        let mut toc_jump = None;
         let mut chapter_delta: i64 = 0;
 
         let keys = ctx.input(|i| {
@@ -1430,9 +1503,9 @@ impl ReaderApp {
             reader.follow_preferences(prefs);
         }
 
-        let (show_toc, toc, current) = match &self.screen {
-            Screen::Reader(reader) => (reader.show_toc, reader.toc.clone(), reader.chapter),
-            _ => (false, Arc::default(), 0),
+        let (show_toc, toc, mut current) = match &self.screen {
+            Screen::Reader(reader) => (reader.show_toc, reader.toc.clone(), reader.entry),
+            _ => (false, Arc::default(), None),
         };
 
         if show_toc {
@@ -1462,7 +1535,6 @@ impl ReaderApp {
                     });
                     ui.add_space(8.0);
                     ScrollArea::vertical().id_salt("toc").show(ui, |ui| {
-                        let mut current = Some(current);
                         for node in toc.iter() {
                             toc_node(ui, node, 0, &mut current, &mut toc_jump);
                         }
@@ -1535,7 +1607,8 @@ impl ReaderApp {
                 ..Margin::ZERO
             }))
             .show(ui, |ui| {
-                let (chapter_index, restore, pending_offset, base) = match &mut self.screen {
+                let (chapter_index, restore, anchor, pending_offset, base) = match &mut self.screen
+                {
                     Screen::Reader(reader) => {
                         let chapter_index = reader.chapter;
                         let base = reader
@@ -1547,6 +1620,7 @@ impl ReaderApp {
                         (
                             chapter_index,
                             reader.restore.take(),
+                            reader.anchor.take(),
                             reader.pending_offset.take(),
                             base,
                         )
@@ -1575,24 +1649,39 @@ impl ReaderApp {
                     area = area.vertical_scroll_offset(offset);
                 }
                 let column_width = self.state.column_width;
+                let mut tally = DrawTally::default();
+                let mut top = 0.0;
                 let output = area.show(ui, |ui| {
+                    top = ui.cursor().top();
                     column(ui, column_width, |ui| {
-                        ui.add_space(32.0);
-                        let actions = draw_blocks(ui, self, &base, chapter_index, &blocks);
+                        ui.add_space(CHAPTER_TOP);
+                        let actions =
+                            draw_blocks(ui, self, &base, chapter_index, &blocks, &mut tally);
                         ui.add_space(64.0);
                         actions
                     })
                 });
 
                 let scrollable = (output.content_size.y - output.inner_rect.height()).max(1.0);
+                // How far down the chapter an id is.
+                let place = |id: &str| tally.anchors.get(id).map(|y| y - top);
                 if let Screen::Reader(reader) = &mut self.screen {
                     if let Some(fraction) = restore {
-                        let target = (fraction * scrollable).clamp(0.0, scrollable);
+                        let target = anchor
+                            .and_then(|id| place(&id))
+                            .map_or(fraction * scrollable, |y| y - ANCHOR_MARGIN)
+                            .clamp(0.0, scrollable);
                         reader.pending_offset = Some(target);
                         ctx.request_repaint();
                     } else {
-                        reader.fraction =
-                            (output.state.clamped_offset().y / scrollable).clamp(0.0, 1.0);
+                        let offset = output.state.clamped_offset().y;
+                        reader.fraction = (offset / scrollable).clamp(0.0, 1.0);
+                        let entry = current_entry(&reader.toc, chapter_index, offset, place);
+                        if reader.entry != entry {
+                            reader.entry = entry;
+                            // The sidebar has already been drawn.
+                            ctx.request_repaint();
+                        }
                     }
                 }
                 output.inner
@@ -1607,29 +1696,15 @@ impl ReaderApp {
                     }
                 }
                 LinkAction::Internal(target) => {
-                    let index = match &self.screen {
-                        Screen::Reader(reader) => {
-                            let base = reader
-                                .book
-                                .chapters
-                                .get(reader.chapter)
-                                .map(|c| c.base.as_str())
-                                .unwrap_or_default();
-                            find_chapter(&reader.book, base, &target)
-                        }
-                        _ => None,
-                    };
-                    if let Some(index) = index {
-                        self.change_chapter(index);
-                    }
+                    self.follow_link(&target);
                 }
             }
         }
 
-        if let Some(jump) = toc_jump
-            && jump < chapters
+        if let Some((chapter, anchor)) = toc_jump
+            && chapter < chapters
         {
-            self.change_chapter(jump);
+            self.go_to(chapter, anchor);
         }
         if chapter_delta != 0
             && let Screen::Reader(reader) = &self.screen
@@ -1662,26 +1737,68 @@ fn find_chapter(book: &Book, base: &str, target: &str) -> Option<usize> {
         })
 }
 
-/// Draw a contents entry and those inside it. `current` is the chapter being
-/// read, until the first entry that points into it has been marked.
+/// Contents entries in the order `toc_node` draws them.
+fn toc_entries<'a>(nodes: &'a [TocNode], depth: usize, out: &mut Vec<&'a TocNode>) {
+    for node in nodes {
+        out.push(node);
+        if depth < MAX_DEPTH {
+            toc_entries(&node.children, depth + 1, out);
+        }
+    }
+}
+
+/// The contents entry being read, as its number in the order drawn: the one
+/// that points furthest into the book without being below the top of the view,
+/// or the first of those that point at the same place. `offset` is how far the
+/// chapter is scrolled, and `place` finds an id in it. An id that is not found
+/// counts as the chapter's top, which is where its links lead.
+fn current_entry(
+    toc: &[TocNode],
+    chapter: usize,
+    offset: f32,
+    place: impl Fn(&str) -> Option<f32>,
+) -> Option<usize> {
+    let mut entries = Vec::new();
+    toc_entries(toc, 0, &mut entries);
+    let mut best = None;
+    for (i, node) in entries.into_iter().enumerate() {
+        let y = if node.chapter < chapter {
+            // All of these have been passed, so the last one counts.
+            i as f32
+        } else {
+            node.fragment.as_deref().and_then(&place).unwrap_or(0.0)
+        };
+        // A heading on the chapter's first line counts from the start.
+        let is_reached =
+            node.chapter < chapter || node.chapter == chapter && y <= offset + CHAPTER_TOP;
+        let target = (node.chapter, y);
+        if is_reached && best.is_none_or(|(_, furthest)| target > furthest) {
+            best = Some((i, target));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// Draw a contents entry and those inside it. `current` counts down the entries
+/// left before the one being read, until that one has been marked.
 fn toc_node(
     ui: &mut Ui,
     node: &TocNode,
     depth: usize,
     current: &mut Option<usize>,
-    jump: &mut Option<usize>,
+    jump: &mut Option<(usize, Option<String>)>,
 ) {
     const MIN_LABEL_WIDTH: f32 = 60.0;
     let label = shorten(&node.label, MAX_TOC_LABEL);
     ui.horizontal(|ui| {
         let deepest = (ui.available_width() - MIN_LABEL_WIDTH).max(8.0);
         ui.add_space((8.0 + depth as f32 * 16.0).min(deepest));
-        let colour = if *current == Some(node.chapter) {
-            *current = None;
+        let colour = if *current == Some(0) {
             theme::BEAK
         } else {
             theme::MUTED
         };
+        *current = current.and_then(|left| left.checked_sub(1));
         let response = ui.add(
             egui::Label::new(
                 RichText::new(label.as_ref())
@@ -1694,7 +1811,7 @@ fn toc_node(
         );
         let response = response.on_hover_text(label.as_ref());
         if response.clicked() {
-            *jump = Some(node.chapter);
+            *jump = Some((node.chapter, node.fragment.clone()));
         }
         response.on_hover_cursor(egui::CursorIcon::PointingHand);
     });
@@ -2586,6 +2703,9 @@ fn column_weights(rows: &[Vec<Vec<Block>>]) -> Vec<usize> {
 fn cell_length(cell: &[Block]) -> usize {
     let mut longest = 0;
     for block in cell {
+        if matches!(block, Block::Anchor(_)) {
+            continue;
+        }
         let (Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. }) = block else {
             return MAX_COLUMN_WEIGHT;
         };
@@ -2636,13 +2756,14 @@ fn draw_blocks(
     base: &str,
     chapter: usize,
     blocks: &[Block],
+    tally: &mut DrawTally,
 ) -> Vec<LinkAction> {
     let mut view = DrawView {
         ui,
         app,
         base,
         chapter,
-        tally: &mut DrawTally::default(),
+        tally,
         actions: Vec::new(),
         indent: 0.0,
         depth: 0,
@@ -2850,21 +2971,25 @@ impl DrawView<'_> {
                 );
                 self.ui.add_space(14.0);
             }
-            Block::Table(rows) => {
+            Block::Table { rows, header_rows } => {
                 self.ui.add_space(8.0);
-                self.table(rows);
+                self.table(rows, *header_rows);
                 self.ui.add_space(8.0);
+            }
+            Block::Anchor(id) => {
+                let top = self.ui.cursor().top();
+                self.tally.anchors.entry(id.clone()).or_insert(top);
             }
         }
     }
 
-    fn table(&mut self, rows: &[Vec<Vec<Block>>]) {
+    fn table(&mut self, rows: &[Vec<Vec<Block>>], header_rows: usize) {
         let available = self.ui.available_width() - self.indent;
         let min = (self.app.state.font_size * 4.0).max(80.0);
         let widths = column_widths(&column_weights(rows), available, min);
         self.tally.tables = self.tally.tables.wrapping_add(1);
         if table_width(&widths) <= available + 1.0 {
-            self.table_rows(rows, &widths);
+            self.table_rows(rows, header_rows, &widths);
             return;
         }
 
@@ -2886,7 +3011,7 @@ impl DrawView<'_> {
                 indent: 0.0,
                 depth,
             };
-            view.table_rows(rows, &widths);
+            view.table_rows(rows, header_rows, &widths);
             // Room for the scroll bar, which floats over the content.
             view.ui.add_space(12.0);
             actions = view.actions;
@@ -2894,11 +3019,21 @@ impl DrawView<'_> {
         self.actions.append(&mut actions);
     }
 
-    fn table_rows(&mut self, rows: &[Vec<Vec<Block>>], widths: &[f32]) {
+    fn table_rows(&mut self, rows: &[Vec<Vec<Block>>], header_rows: usize, widths: &[f32]) {
         let origin = self.ui.available_rect_before_wrap().min + Vec2::new(self.indent, 0.0);
         let mut top = origin.y;
         let mut bottom = origin.y;
-        for row in rows {
+        for (i, row) in rows.iter().enumerate() {
+            if i > 0 && i == header_rows {
+                // Halfway between the text above and below.
+                let space_above = PARAGRAPH_GAP + self.ui.spacing().item_spacing.y;
+                let y = bottom + (TABLE_GAP.y - space_above) / 2.0;
+                self.ui.painter().hline(
+                    origin.x..=origin.x + table_width(widths),
+                    y,
+                    Stroke::new(1.0, theme::LINE),
+                );
+            }
             let mut left = origin.x;
             for (cell, width) in row.iter().zip(widths) {
                 let rect = Rect::from_min_max(
@@ -3322,7 +3457,10 @@ mod tests {
             show_toc: false,
             fraction: 0.4,
             restore: None,
+            anchor: None,
             pending_offset: None,
+            history: Vec::new(),
+            entry: None,
             toc: Arc::default(),
             prefs: LayoutPrefs::of(&state),
         };
@@ -3383,6 +3521,13 @@ mod painter_tests {
         }
     }
 
+    fn table(rows: Vec<Vec<Vec<Block>>>) -> Block {
+        Block::Table {
+            rows,
+            header_rows: 0,
+        }
+    }
+
     fn context() -> Context {
         let ctx = Context::default();
         ctx.set_fonts(theme::font_definitions());
@@ -3418,6 +3563,7 @@ mod painter_tests {
         output: egui::FullOutput,
         actions: Vec<LinkAction>,
         bounds: Rect,
+        anchors: HashMap<Arc<str>, f32>,
     }
 
     /// Draw the blocks for one frame in a column `WIDTH` wide at the origin.
@@ -3435,14 +3581,16 @@ mod painter_tests {
         };
         let mut actions = Vec::new();
         let mut bounds = Rect::NOTHING;
+        let mut tally = DrawTally::default();
         let mut output = ctx.run_ui(input, |ui| {
+            tally = DrawTally::default();
             let area = ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let column = Rect::from_min_size(ui.max_rect().min, Vec2::new(WIDTH, 600.0));
                 let builder = egui::UiBuilder::new()
                     .max_rect(column)
                     .layout(Layout::top_down(Align::Min));
                 ui.scope_builder(builder, |ui| {
-                    actions.extend(draw_blocks(ui, app, "", 0, blocks));
+                    actions.extend(draw_blocks(ui, app, "", 0, blocks, &mut tally));
                     ui.min_rect()
                 })
                 .inner
@@ -3455,6 +3603,7 @@ mod painter_tests {
             output,
             actions,
             bounds,
+            anchors: tally.anchors,
         }
     }
 
@@ -3725,7 +3874,7 @@ mod painter_tests {
         let mut app = app(&ctx);
         let long = "a cell with enough words that it has to wrap in its column";
         let cell = || vec![para(vec![text(long)], HtmlAlign::Left)];
-        let blocks = [Block::Table(vec![vec![cell(), cell()]])];
+        let blocks = [table(vec![vec![cell(), cell()]])];
         let drawn = frame(&ctx, &mut app, &blocks, vec![]);
         let texts = painted(&drawn);
         assert_eq!(texts.len(), 2);
@@ -3738,7 +3887,7 @@ mod painter_tests {
     /// A chapter with a bit of everything, including awkward sizes.
     fn mixed_chapter() -> Vec<Block> {
         let cell = |t: &str| vec![para(vec![text(t)], HtmlAlign::Left)];
-        let table = |cols: usize| Block::Table(vec![vec![cell("cell text"); cols]; 3]);
+        let text_table = |cols: usize| table(vec![vec![cell("cell text"); cols]; 3]);
         let sized = |scale: f32| Inline::Text {
             text: "sized".to_owned(),
             style: SpanStyle {
@@ -3764,17 +3913,20 @@ mod painter_tests {
                 align: HtmlAlign::Justify,
                 first_indent_em: f32::NAN,
             },
-            table(2),
-            table(2),
-            table(40),
-            table(40),
-            Block::Table(vec![vec![]]),
-            Block::Table(vec![vec![vec![table(2), table(40)], cell("beside")]]),
-            Block::Quote(vec![table(3), table(3)]),
+            text_table(2),
+            text_table(2),
+            text_table(40),
+            text_table(40),
+            table(vec![vec![]]),
+            table(vec![vec![
+                vec![text_table(2), text_table(40)],
+                cell("beside"),
+            ]]),
+            Block::Quote(vec![text_table(3), text_table(3)]),
             Block::List {
                 ordered: true,
                 start: u64::MAX - 1,
-                items: vec![cell("item"), vec![table(40)], vec![], cell("last")],
+                items: vec![cell("item"), vec![text_table(40)], vec![], cell("last")],
             },
             Block::List {
                 ordered: true,
@@ -3832,9 +3984,9 @@ mod painter_tests {
                 start: 1,
                 items: vec![inner],
             },
-            2 => Block::Table(vec![vec![inner]]),
+            2 => table(vec![vec![inner]]),
             // Too many columns to fit, so it scrolls sideways.
-            _ => Block::Table(vec![vec![inner], vec![vec![]; 12]]),
+            _ => table(vec![vec![inner], vec![vec![]; 12]]),
         };
         let ctx = context();
         let mut app = app(&ctx);
@@ -3885,12 +4037,14 @@ mod painter_tests {
         let mut node = TocNode {
             label: "bottom".to_owned(),
             chapter: 0,
+            fragment: None,
             children: Vec::new(),
         };
         for _ in 0..500 {
             node = TocNode {
                 label: "é".repeat(5000),
                 chapter: 0,
+                fragment: None,
                 children: vec![node],
             };
         }
@@ -3956,7 +4110,10 @@ mod painter_tests {
             show_toc: false,
             fraction: 0.0,
             restore: None,
+            anchor: None,
             pending_offset: None,
+            history: Vec::new(),
+            entry: None,
             toc: Arc::default(),
             prefs: LayoutPrefs::of(&app.state),
         }));
@@ -4092,7 +4249,7 @@ mod painter_tests {
             .chunks(4)
             .map(|row| row.iter().map(|name| vec![picture_block(name)]).collect())
             .collect();
-        let blocks = [Block::Table(rows)];
+        let blocks = [table(rows)];
         let loaded = |app: &ReaderApp| names.iter().filter(|name| is_loaded(app, name)).count();
         frame(&ctx, &mut app, &blocks, vec![]);
         let first = loaded(&app);
@@ -4377,27 +4534,25 @@ mod painter_tests {
         );
     }
 
-    #[test]
-    fn only_the_first_entry_for_a_chapter_is_current() {
-        let entry = |label: &str, chapter, children| TocNode {
+    fn entry(label: &str, chapter: usize, id: &str, children: Vec<TocNode>) -> TocNode {
+        TocNode {
             label: label.to_owned(),
             chapter,
+            fragment: (!id.is_empty()).then(|| id.to_owned()),
             children,
-        };
-        let nodes = [
-            entry("one", 0, vec![entry("in one", 0, vec![])]),
-            entry("two", 1, vec![entry("in two", 1, vec![])]),
-            entry("also two", 1, vec![]),
-        ];
+        }
+    }
+
+    /// The labels of the entries marked as current.
+    fn marked(nodes: &[TocNode], mut current: Option<usize>) -> Vec<String> {
         let ctx = context();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let mut current = Some(1);
-            for node in &nodes {
+            for node in nodes {
                 toc_node(ui, node, 0, &mut current, &mut None);
             }
         });
         output.textures_delta.clear();
-        let marked: Vec<String> = output
+        output
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
@@ -4406,8 +4561,160 @@ mod painter_tests {
             })
             .filter(|job| job.sections[0].format.color == theme::BEAK)
             .map(|job| job.text.clone())
-            .collect();
-        assert_eq!(marked, ["two"]);
+            .collect()
+    }
+
+    #[test]
+    fn only_the_first_entry_for_a_chapter_is_current() {
+        let nodes = [
+            entry("one", 0, "", vec![entry("in one", 0, "", vec![])]),
+            entry("two", 1, "", vec![entry("in two", 1, "", vec![])]),
+            entry("also two", 1, "", vec![]),
+        ];
+        let current = current_entry(&nodes, 1, 0.0, |_| None);
+        assert_eq!(marked(&nodes, current), ["two"]);
+        assert!(marked(&nodes, None).is_empty());
+    }
+
+    #[test]
+    fn the_current_entry_follows_the_scroll_position() {
+        let nodes = [
+            entry("one", 0, "", vec![entry("end of one", 0, "z", vec![])]),
+            entry(
+                "two",
+                2,
+                "top",
+                vec![
+                    entry("middle", 2, "m", vec![]),
+                    entry("lost", 2, "gone", vec![]),
+                    entry("end", 2, "e", vec![]),
+                ],
+            ),
+            // Out of order, so it must not win by being last.
+            entry("cover", 0, "", vec![]),
+        ];
+        let place = |id: &str| match id {
+            "top" => Some(CHAPTER_TOP),
+            "m" => Some(500.0),
+            "e" => Some(900.0),
+            _ => None,
+        };
+        let current = |chapter, offset| current_entry(&nodes, chapter, offset, place);
+        for (offset, expected) in [
+            (0.0, "two"),
+            (400.0, "two"),
+            (500.0 - ANCHOR_MARGIN, "middle"),
+            (850.0, "middle"),
+            (5000.0, "end"),
+        ] {
+            assert_eq!(marked(&nodes, current(2, offset)), [expected], "{offset}");
+        }
+        // A chapter with no entry of its own carries on from the one before.
+        assert_eq!(current_entry(&nodes[..1], 1, 0.0, place), Some(1));
+        assert_eq!(current_entry(&nodes[1..2], 1, 0.0, place), None);
+        // Before the chapter has been drawn.
+        assert_eq!(
+            marked(&nodes, current_entry(&nodes, 2, 0.0, |_| None)),
+            ["two"]
+        );
+    }
+
+    #[test]
+    fn anchors_are_level_with_the_block_after_them() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let named = |id: &str, chr: &str| {
+            vec![
+                Block::Anchor(id.into()),
+                para(vec![text(chr)], HtmlAlign::Left),
+            ]
+        };
+        let many = vec![named("wide", "W"); 12];
+        let blocks = [
+            named("plain", "P"),
+            vec![Block::Quote(named("quote", "Q"))],
+            vec![Block::List {
+                ordered: false,
+                start: 1,
+                items: vec![named("item", "I"), named("next", "N")],
+            }],
+            vec![table(vec![
+                vec![named("cell", "C")],
+                vec![named("row", "R")],
+            ])],
+            vec![table(vec![many])],
+            // A second use of an id does not move it.
+            named("plain", "X"),
+        ]
+        .concat();
+        let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+        for (id, chr) in [
+            ("plain", 'P'),
+            ("quote", 'Q'),
+            ("item", 'I'),
+            ("next", 'N'),
+            ("cell", 'C'),
+            ("row", 'R'),
+            ("wide", 'W'),
+        ] {
+            let gap = glyph_rect(&drawn, chr).top() - drawn.anchors[id];
+            assert!((0.0..4.0).contains(&gap), "{id}: {gap}");
+        }
+    }
+
+    #[test]
+    fn header_rows_have_a_rule_under_them() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let row = |chr: &str| vec![vec![para(vec![text(chr)], HtmlAlign::Left)]; 2];
+        let mut lines = |header_rows| {
+            let blocks = [Block::Table {
+                rows: vec![row("a"), row("b")],
+                header_rows,
+            }];
+            let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+            (painted_lines(&drawn), drawn)
+        };
+        let (found, drawn) = lines(1);
+        let [([start, end], stroke)] = found[..] else {
+            panic!("expected one line: {found:?}");
+        };
+        assert_eq!(stroke, Stroke::new(1.0, theme::LINE));
+        assert_eq!(end.x - start.x, WIDTH);
+        let above = start.y - glyph_rect(&drawn, 'a').bottom();
+        let below = glyph_rect(&drawn, 'b').top() - start.y;
+        assert!(above > 2.0 && below > 2.0, "{above} {below}");
+        assert!((above - below).abs() < 3.0, "{above} {below}");
+        // There is nothing to separate without rows of both kinds.
+        for header_rows in [0, 2, usize::MAX] {
+            assert!(lines(header_rows).0.is_empty(), "{header_rows}");
+        }
+    }
+
+    #[test]
+    fn anchors_do_not_widen_a_table_column() {
+        let cell = [
+            Block::Anchor("x".into()),
+            para(vec![text("four")], HtmlAlign::Left),
+        ];
+        assert_eq!(cell_length(&cell), 4);
+    }
+
+    #[test]
+    fn places_to_go_back_to_are_limited() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        assert!(!app.follow_link("#x"));
+        app.go_back();
+        open_test_book(&mut app, vec![]);
+        assert!(!app.follow_link("gone.xhtml#x"));
+        for _ in 0..MAX_HISTORY + 5 {
+            assert!(app.follow_link("#x"));
+        }
+        let Screen::Reader(reader) = &app.screen else {
+            panic!("expected the reader");
+        };
+        assert_eq!(reader.history.len(), MAX_HISTORY);
     }
 
     #[test]

@@ -4,15 +4,36 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
 use egui::epaint::TextShape;
-use egui::{Color32, Context, Event, FullOutput, Pos2, RawInput, Rect, Shape, Theme, Vec2};
+use egui::{
+    Color32, Context, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect,
+    Shape, Theme, Vec2,
+};
 use epub_reader::state::{State, Typeface};
 use epub_reader::theme;
 use epub_reader::ui::ReaderApp;
 
 const FRAMES: usize = 6;
 
+const NAV_POINTS: &str = r#"
+  <navPoint id="n1" playOrder="1"><navLabel><text>First entry</text></navLabel><content src="c1.xhtml"/></navPoint>
+  <navPoint id="n2" playOrder="2"><navLabel><text>Second entry</text></navLabel><content src="c2.xhtml"/></navPoint>
+"#;
+
 /// A two-chapter EPUB with a contents list.
 fn write_epub(path: &Path) {
+    write_epub_with(
+        path,
+        NAV_POINTS,
+        "<html><body><h1>Opening heading</h1><p>Some <b>bold</b> text.</p></body></html>",
+        "<html><body><h1>Closing heading</h1><ul><li>item</li></ul></body></html>",
+    );
+}
+
+fn write_epub_with(path: &Path, nav_points: &str, first: &str, second: &str) {
+    let ncx = format!(
+        r#"<?xml version="1.0"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><navMap>{nav_points}</navMap></ncx>"#
+    );
     let files = [
         ("mimetype", "application/epub+zip"),
         (
@@ -40,22 +61,9 @@ fn write_epub(path: &Path) {
   <spine toc="ncx"><itemref idref="c1"/><itemref idref="c2"/></spine>
 </package>"#,
         ),
-        (
-            "toc.ncx",
-            r#"<?xml version="1.0"?>
-<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><navMap>
-  <navPoint id="n1" playOrder="1"><navLabel><text>First entry</text></navLabel><content src="c1.xhtml"/></navPoint>
-  <navPoint id="n2" playOrder="2"><navLabel><text>Second entry</text></navLabel><content src="c2.xhtml"/></navPoint>
-</navMap></ncx>"#,
-        ),
-        (
-            "c1.xhtml",
-            "<html><body><h1>Opening heading</h1><p>Some <b>bold</b> text.</p></body></html>",
-        ),
-        (
-            "c2.xhtml",
-            "<html><body><h1>Closing heading</h1><ul><li>item</li></ul></body></html>",
-        ),
+        ("toc.ncx", &ncx),
+        ("c1.xhtml", first),
+        ("c2.xhtml", second),
     ];
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options =
@@ -332,4 +340,181 @@ fn every_line_of_the_licence_is_shown() {
         }
     }
     assert!(!text.contains("---"));
+}
+
+const WINDOW: Vec2 = Vec2::new(1100.0, 760.0);
+
+/// Open a book whose chapters are long enough to scroll, with ids to link to
+/// and contents entries that point inside the second one.
+fn app_with_links(dir: &Path) -> (Context, ReaderApp) {
+    let filler = |name: &str, from: usize| -> String {
+        (from..from + 40)
+            .map(|i| format!("<p>{name} filler {i}</p>"))
+            .collect()
+    };
+    let point = |label: &str, src: &str| {
+        format!(
+            r#"<navPoint><navLabel><text>{label}</text></navLabel><content src="{src}"/></navPoint>"#
+        )
+    };
+    let nav_points = [
+        point("Entry one", "c1.xhtml"),
+        point("Entry two", "c2.xhtml"),
+        point("Entry notes", "c2.xhtml#notes"),
+        point("Entry end", "c2.xhtml#end"),
+    ]
+    .concat();
+    let first = [
+        "<html><body><p>First top</p>",
+        &filler("first", 0),
+        "<p id='mid'>First middle</p>",
+        &filler("first", 40),
+        "</body></html>",
+    ]
+    .concat();
+    let second = [
+        "<html><body><p>Second top</p>",
+        &filler("second", 0),
+        "<table id='notes'><tr><td>Notes table</td></tr></table>",
+        &filler("second", 40),
+        "<p>Before <a id='end'></a>end</p>",
+        &filler("second", 80),
+        "</body></html>",
+    ]
+    .concat();
+    let path = dir.join("links.epub");
+    write_epub_with(&path, &nav_points, &first, &second);
+    let (ctx, mut app) = app_in(dir, Typeface::Sans);
+    app.try_open_book(path, &ctx).unwrap();
+    app.set_contents_open(true);
+    (ctx, app)
+}
+
+/// Draw a few frames, the first with these events, and return the last.
+fn settle(ctx: &Context, app: &mut ReaderApp, events: &[Event]) -> FullOutput {
+    let input = RawInput {
+        events: events.to_vec(),
+        ..Default::default()
+    };
+    let mut output = frame(ctx, app, WINDOW, input);
+    for _ in 0..FRAMES {
+        output = frame(ctx, app, WINDOW, RawInput::default());
+    }
+    output
+}
+
+/// The labels of the contents entries marked as current.
+fn marked_entries(output: &FullOutput) -> Vec<&str> {
+    output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Text(text) if seen_colour(text) == theme::BEAK => Some(text.galley.text()),
+            _ => None,
+        })
+        .filter(|text| text.starts_with("Entry"))
+        .collect()
+}
+
+/// Check that this text is the first in the view, just under the title bar.
+#[track_caller]
+fn assert_at_top(output: &FullOutput, wanted: &str) {
+    const BAR_HEIGHT: f32 = 48.0;
+    let gap = find_text(output, wanted).pos.y - BAR_HEIGHT;
+    assert!((0.0..40.0).contains(&gap), "{wanted:?} is {gap} down");
+}
+
+#[test]
+fn links_lead_to_a_place_inside_a_chapter() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_with_links(dir.path());
+    assert_eq!(marked_entries(&settle(&ctx, &mut app, &[])), ["Entry one"]);
+
+    for (link, text, entry) in [
+        ("#mid", "First middle", "Entry one"),
+        ("c2.xhtml#notes", "Notes table", "Entry notes"),
+        ("#end", "Before end", "Entry end"),
+        ("c2.xhtml", "Second top", "Entry two"),
+        ("c1.xhtml#mid", "First middle", "Entry one"),
+        ("c2.xhtml#gone", "Second top", "Entry two"),
+        ("c2.xhtml#e%6Ed", "Before end", "Entry end"),
+        ("#gone", "Second top", "Entry two"),
+    ] {
+        assert!(app.follow_link(link), "{link}");
+        let output = settle(&ctx, &mut app, &[]);
+        assert_at_top(&output, text);
+        assert_eq!(marked_entries(&output), [entry], "{link}");
+    }
+    assert!(!app.follow_link("c3.xhtml#mid"));
+    assert_at_top(&settle(&ctx, &mut app, &[]), "Second top");
+}
+
+#[test]
+fn going_back_returns_to_the_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_with_links(dir.path());
+    app.scroll_to_fraction(0.3);
+    let output = settle(&ctx, &mut app, &[]);
+    let start = find_text(&output, "first filler 30").pos;
+
+    let key = |pressed| Event::Key {
+        key: Key::ArrowLeft,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::ALT,
+    };
+    let button = |pressed| Event::PointerButton {
+        pos: Pos2::new(600.0, 400.0),
+        button: PointerButton::Extra1,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let alt = Event::ModifiersChanged(Modifiers::ALT);
+    let no_alt = Event::ModifiersChanged(Modifiers::NONE);
+    for back in [
+        &[alt, key(true), key(false)],
+        &[no_alt, button(true), button(false)],
+    ] {
+        app.follow_link("c2.xhtml#notes");
+        settle(&ctx, &mut app, &[]);
+        app.follow_link("#end");
+        assert_at_top(&settle(&ctx, &mut app, &[]), "Before end");
+
+        let output = settle(&ctx, &mut app, back);
+        assert_at_top(&output, "Notes table");
+        // The second time there is nowhere further to go.
+        for _ in 0..2 {
+            let output = settle(&ctx, &mut app, back);
+            let pos = find_text(&output, "first filler 30").pos;
+            assert!((pos.y - start.y).abs() < 2.0, "{pos:?} {start:?}");
+        }
+    }
+}
+
+#[test]
+fn contents_entries_lead_to_their_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app) = app_with_links(dir.path());
+    for (entry, text) in [
+        ("Entry end", "Before end"),
+        ("Entry notes", "Notes table"),
+        ("Entry one", "First top"),
+        ("Entry notes", "Notes table"),
+        ("Entry two", "Second top"),
+    ] {
+        let output = settle(&ctx, &mut app, &[]);
+        let pos = find_text(&output, entry).pos + Vec2::splat(4.0);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        settle(&ctx, &mut app, &[Event::PointerMoved(pos)]);
+        settle(&ctx, &mut app, &[button(true)]);
+        let output = settle(&ctx, &mut app, &[button(false)]);
+        assert_at_top(&output, text);
+        assert_eq!(marked_entries(&output), [entry]);
+    }
 }

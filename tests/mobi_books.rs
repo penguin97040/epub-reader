@@ -390,3 +390,44 @@ fn long_titles_and_labels_are_shortened() {
     let book = open_bytes(&file).expect("book opens");
     assert_eq!(book.title.chars().count(), 300);
 }
+
+/// Positions count the bytes in the file, before the text is decoded.
+#[test]
+fn links_by_position_lead_to_the_right_section() {
+    for encoding in [65001, 1252] {
+        let encode = |text: &str| match encoding {
+            65001 => text.as_bytes().to_vec(),
+            _ => text.chars().map(|c| c as u8).collect(),
+        };
+        let link = |target: usize| format!("<a filepos={target:010}>note</a>");
+        let before = |target| {
+            encode(&format!(
+                "<h1>One</h1><p>café {}</p><mbp:pagebreak/><h1>Two</h1><p>résumé</p>",
+                link(target)
+            ))
+        };
+        let target = before(0).len();
+        let text = [before(target), encode("<p>The note</p>")].concat();
+
+        // Split into two records, which positions do not count.
+        let (first, second) = text.split_at(20);
+        let book = Fixture {
+            encoding,
+            text: vec![first.to_vec(), second.to_vec()],
+            ..Fixture::default()
+        }
+        .open();
+        assert_eq!(book.chapter_paths, ["section-1", "section-2"]);
+        let link = format!("<a href=\"section-2#filepos{target}\">note</a>");
+        assert_eq!(
+            book.chapters[0].html,
+            format!("<h1>One</h1><p>café {link}</p>")
+        );
+        let anchor = format!("<span id=\"filepos{target}\"></span>");
+        assert_eq!(
+            book.chapters[1].html,
+            format!("<h1>Two</h1><p>résumé</p>{anchor}<p>The note</p>")
+        );
+        assert_eq!(book.toc[1].label, "Two");
+    }
+}

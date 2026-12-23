@@ -3,7 +3,9 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use html5ever::tendril::StrTendril;
@@ -62,6 +64,10 @@ const MAX_HREF_LEN: usize = 2048;
 const MAX_HREF_TOTAL: usize = 16 * 1024 * 1024;
 /// Bytes in an image written into the markup as a `data:` address.
 const MAX_DATA_URI_LEN: usize = 16 * 1024 * 1024;
+/// Ids kept in one chapter as the targets of links.
+const MAX_ANCHORS: usize = 20_000;
+/// Bytes in one of those ids. Longer ones are ignored.
+pub(crate) const MAX_ID_LEN: usize = 256;
 /// Relative font sizes, however deeply they are nested.
 const MIN_SCALE: f32 = 0.5;
 const MAX_SCALE: f32 = 3.0;
@@ -171,7 +177,13 @@ pub enum Block {
         alt: String,
     },
     Rule,
-    Table(Vec<Vec<Vec<Block>>>),
+    Table {
+        rows: Vec<Vec<Vec<Block>>>,
+        /// How many of the first rows are headings for the columns.
+        header_rows: usize,
+    },
+    /// An id that links can point at, in front of the block that carries it.
+    Anchor(Arc<str>),
 }
 
 impl Block {
@@ -199,6 +211,8 @@ fn parse_blocks_within(html: &str, limits: &Limits) -> Vec<Block> {
     let mut walker = Walker::new(limits);
     let mut out = Vec::new();
     walker.walk_blocks(&document, &StyleState::default(), &mut out);
+    // Ids at the very end, with nothing after them.
+    walker.place_anchors(&mut out);
     if walker.cut || !parsed_whole || kept.len() < html.len() {
         out.push(Block::Paragraph {
             inlines: vec![Inline::Text {
@@ -354,6 +368,7 @@ fn tidy_attribute(attribute: &mut Attribute) -> bool {
             attribute.value = tidy_style(&attribute.value).into();
             !attribute.value.is_empty()
         }
+        "id" | "name" => (1..=MAX_ID_LEN).contains(&attribute.value.len()),
         "align" | "alt" | "href" | "recindex" | "src" | "start" | "xlink:href" => true,
         _ => false,
     }
@@ -744,6 +759,10 @@ struct Walker<'a> {
     blocks: usize,
     inlines: usize,
     href_bytes: usize,
+    /// Ids seen so far. Only the first use of each counts.
+    ids: HashSet<Arc<str>>,
+    /// Ids waiting for the next block, which is the one they belong to.
+    anchors: Vec<Arc<str>>,
     /// Set once content has been dropped because of a limit.
     cut: bool,
 }
@@ -755,6 +774,8 @@ impl<'a> Walker<'a> {
             blocks: 0,
             inlines: 0,
             href_bytes: 0,
+            ids: HashSet::new(),
+            anchors: Vec::new(),
             cut: false,
         }
     }
@@ -768,6 +789,28 @@ impl<'a> Walker<'a> {
         }
         self.blocks += 1;
         true
+    }
+
+    /// Note the names that links may use for an element.
+    fn note_ids(&mut self, tag: &str, attrs: &[Attribute]) {
+        let name = attr(attrs, "name").filter(|_| tag == "a");
+        for id in attr(attrs, "id").into_iter().chain(name) {
+            if self.ids.len() < MAX_ANCHORS && !self.ids.contains(id) {
+                let id: Arc<str> = id.into();
+                self.ids.insert(id.clone());
+                self.anchors.push(id);
+            }
+        }
+    }
+
+    fn place_anchors(&mut self, out: &mut Vec<Block>) {
+        out.extend(self.anchors.drain(..).map(Block::Anchor));
+    }
+
+    /// Add a block that holds no others, after the ids that belong to it.
+    fn push_block(&mut self, block: Block, out: &mut Vec<Block>) {
+        self.place_anchors(out);
+        out.push(block);
     }
 
     fn push_inline(&mut self, inline: Inline, out: &mut Vec<Inline>) {
@@ -806,6 +849,7 @@ impl<'a> Walker<'a> {
                 if is_hidden(tag, &attrs) {
                     return;
                 }
+                self.note_ids(tag, &attrs);
                 let mut state = state.clone();
                 apply_block_attrs(&attrs, &mut state);
                 state.depth += 1;
@@ -830,11 +874,12 @@ impl<'a> Walker<'a> {
                             self.walk_inlines(child, &state, &mut inlines);
                         }
                         clean_inlines(&mut inlines);
-                        out.push(Block::Heading {
+                        let heading = Block::Heading {
                             level,
                             inlines,
                             align: state.align.unwrap_or_default(),
-                        });
+                        };
+                        self.push_block(heading, out);
                     }
                     "p" => {
                         if !self.take_block() {
@@ -845,11 +890,12 @@ impl<'a> Walker<'a> {
                             self.walk_inlines(child, &state, &mut inlines);
                         }
                         clean_inlines(&mut inlines);
-                        out.push(Block::Paragraph {
+                        let paragraph = Block::Paragraph {
                             inlines,
                             align: state.align.unwrap_or_default(),
                             first_indent_em: indent_attr(&attrs),
-                        });
+                        };
+                        self.push_block(paragraph, out);
                     }
                     "ul" | "ol" if can_nest => {
                         if !self.take_block() {
@@ -873,6 +919,9 @@ impl<'a> Walker<'a> {
                             if is_item(&group[0]) {
                                 if !self.take_block() {
                                     break;
+                                }
+                                if let NodeData::Element { attrs, .. } = &group[0].data {
+                                    self.note_ids("li", &attrs.borrow());
                                 }
                                 let mut item = Vec::new();
                                 let inner = group[0].children.borrow();
@@ -911,12 +960,12 @@ impl<'a> Walker<'a> {
                             return;
                         }
                         let mut text = String::new();
-                        collect_text(node, &mut text);
-                        out.push(Block::Pre(text));
+                        self.collect_text(node, &mut text);
+                        self.push_block(Block::Pre(text), out);
                     }
                     "hr" => {
                         if self.take_block() {
-                            out.push(Block::Rule);
+                            self.push_block(Block::Rule, out);
                         }
                     }
                     "table" => {
@@ -929,9 +978,9 @@ impl<'a> Walker<'a> {
                             return;
                         }
                         state.nesting += 1;
-                        let rows = self.collect_table_rows(node, &state);
+                        let (rows, header_rows) = self.collect_table_rows(node, &state);
                         if !rows.is_empty() {
-                            out.push(Block::Table(rows));
+                            out.push(Block::Table { rows, header_rows });
                         }
                     }
                     _ => {
@@ -987,6 +1036,7 @@ impl<'a> Walker<'a> {
                     } else if state.depth >= MAX_DEPTH {
                         self.flatten(child, state, align, run, Some(out));
                     } else if let Some(state) = inline_state(tag, &attrs.borrow(), state) {
+                        self.note_ids(tag, &attrs.borrow());
                         self.walk_flow(&child.children.borrow(), &state, align, run, out);
                     }
                 }
@@ -1013,7 +1063,7 @@ impl<'a> Walker<'a> {
                 Inline::Image { src, alt } if standalone => {
                     self.push_paragraph(&mut line, align, out);
                     if self.take_block() {
-                        out.push(Block::Image { src, alt });
+                        self.push_block(Block::Image { src, alt }, out);
                     }
                 }
                 inline => line.push(inline),
@@ -1044,11 +1094,12 @@ impl<'a> Walker<'a> {
         });
         let inlines = std::mem::take(line);
         if !blank && self.take_block() {
-            out.push(Block::Paragraph {
+            let paragraph = Block::Paragraph {
                 inlines,
                 align,
                 first_indent_em: 0.0,
-            });
+            };
+            self.push_block(paragraph, out);
         }
     }
 
@@ -1064,6 +1115,7 @@ impl<'a> Walker<'a> {
                 let Some(state) = inline_state(tag, &attrs, state) else {
                     return;
                 };
+                self.note_ids(tag, &attrs);
 
                 match tag {
                     "br" => self.push_inline(Inline::Break, out),
@@ -1111,12 +1163,12 @@ impl<'a> Walker<'a> {
                 return;
             }
             let mut is_boundary = next.is_none();
-            if let Some(node) = next {
+            if let Some(node) = &next {
                 match &node.data {
                     NodeData::Element { name, attrs, .. } => {
                         let tag = name.local.as_ref();
                         if matches!(tag, "br" | "img" | "svg") {
-                            self.walk_inlines(&node, state, run);
+                            self.walk_inlines(node, state, run);
                         } else if !is_hidden(tag, &attrs.borrow()) {
                             is_boundary = is_block_boundary(tag);
                             if is_boundary {
@@ -1125,7 +1177,7 @@ impl<'a> Walker<'a> {
                             pending.extend(node.children.borrow().iter().rev().cloned().map(Some));
                         }
                     }
-                    _ => self.walk_inlines(&node, state, run),
+                    _ => self.walk_inlines(node, state, run),
                 }
             }
             if is_boundary {
@@ -1134,17 +1186,52 @@ impl<'a> Walker<'a> {
                     None => self.push_text(" ", state, run),
                 }
             }
+            // Only now, so that they do not go to the text before a boundary.
+            if let Some(node) = &next
+                && let NodeData::Element { name, attrs, .. } = &node.data
+            {
+                self.note_ids(&name.local, &attrs.borrow());
+            }
         }
     }
 
-    fn collect_table_rows(&mut self, table: &Handle, state: &StyleState) -> Vec<Vec<Vec<Block>>> {
-        let mut rows = Vec::new();
-        let mut pending = vec![table.clone()];
+    /// The text of an element, without its markup.
+    fn collect_text(&mut self, node: &Handle, out: &mut String) {
+        let mut pending = vec![node.clone()];
         while let Some(node) = pending.pop() {
+            if let NodeData::Element { name, attrs, .. } = &node.data {
+                self.note_ids(&name.local, &attrs.borrow());
+            }
+            match &node.data {
+                NodeData::Text { contents } => out.push_str(&contents.borrow()),
+                NodeData::Element { name, .. } if name.local == local_name!("br") => out.push('\n'),
+                _ => pending.extend(node.children.borrow().iter().rev().cloned()),
+            }
+        }
+    }
+
+    /// The rows of a table, and how many of the first ones are header rows: in
+    /// a `<thead>`, or with nothing but `<th>` cells.
+    fn collect_table_rows(
+        &mut self,
+        table: &Handle,
+        state: &StyleState,
+    ) -> (Vec<Vec<Vec<Block>>>, usize) {
+        let mut rows = Vec::new();
+        let mut header_rows = 0;
+        // Each part of the table, and whether it is in a `<thead>`.
+        let mut pending = vec![(table.clone(), false)];
+        while let Some((node, in_head)) = pending.pop() {
             if self.cut {
                 break;
             }
-            if element_tag(&node).as_deref() != Some("tr") {
+            let NodeData::Element { name, attrs, .. } = &node.data else {
+                continue;
+            };
+            let tag = name.local.as_ref();
+            self.note_ids(tag, &attrs.borrow());
+            if tag != "tr" {
+                let in_head = tag == "thead";
                 let children = node.children.borrow();
                 let is_part = |node: &&Handle| {
                     matches!(
@@ -1152,26 +1239,42 @@ impl<'a> Walker<'a> {
                         Some("tr" | "thead" | "tbody" | "tfoot")
                     )
                 };
-                pending.extend(children.iter().rev().filter(is_part).cloned());
+                let parts = children.iter().rev().filter(is_part);
+                pending.extend(parts.map(|part| (part.clone(), in_head)));
                 continue;
             }
             let mut cells = Vec::new();
+            let mut is_header = true;
             for cell in node.children.borrow().iter() {
-                if !matches!(element_tag(cell).as_deref(), Some("td" | "th")) {
+                let NodeData::Element { name, attrs, .. } = &cell.data else {
+                    continue;
+                };
+                let tag = name.local.as_ref();
+                if !matches!(tag, "td" | "th") {
                     continue;
                 }
                 if !self.take_block() {
                     break;
                 }
+                self.note_ids(tag, &attrs.borrow());
+                let mut state = state.clone();
+                if tag == "th" {
+                    state.span.bold = true;
+                } else {
+                    is_header = in_head;
+                }
                 let mut blocks = Vec::new();
-                self.walk_container(&cell.children.borrow(), state, Align::Left, &mut blocks);
+                self.walk_container(&cell.children.borrow(), &state, Align::Left, &mut blocks);
                 cells.push(blocks);
             }
             if !cells.is_empty() {
+                if is_header && header_rows == rows.len() {
+                    header_rows += 1;
+                }
                 rows.push(cells);
             }
         }
-        rows
+        (rows, header_rows)
     }
 }
 
@@ -1190,7 +1293,7 @@ fn inline_state(tag: &str, attrs: &[Attribute], state: &StyleState) -> Option<St
         let href = href.trim();
         if href.len() > MAX_HREF_LEN {
             state.href = None;
-        } else if !href.is_empty() && !href.starts_with('#') {
+        } else if !matches!(href, "" | "#") {
             state.href = Some(href.into());
         }
     }
@@ -1248,8 +1351,8 @@ fn apply_style_attr(attrs: &[Attribute], state: &mut StyleState) {
                 }
             }
             "font-size" => {
-                if let Some(scale) = parse_font_size_keyword(value) {
-                    state.span.scale = clamp_scale(state.span.scale * scale);
+                if let Some(scale) = parse_font_size(value, state.span.scale) {
+                    state.span.scale = clamp_scale(scale);
                 }
             }
             _ => {}
@@ -1257,8 +1360,25 @@ fn apply_style_attr(attrs: &[Attribute], state: &mut StyleState) {
     }
 }
 
+/// The scale a `font-size` asks for inside text of the scale `parent`. Sizes
+/// in fixed units are ignored, so that the reader's own size still counts.
+fn parse_font_size(value: &str, parent: f32) -> Option<f32> {
+    let value = value.trim();
+    let (number, unit) = if let Some(number) = value.strip_suffix("rem") {
+        (number, 1.0)
+    } else if let Some(number) = value.strip_suffix("em") {
+        (number, parent)
+    } else if let Some(number) = value.strip_suffix('%') {
+        (number, parent / 100.0)
+    } else {
+        return parse_font_size_keyword(value).map(|scale| scale * parent);
+    };
+    let number = number.trim().parse::<f32>().ok()?;
+    (number.is_finite() && number >= 0.0).then_some(number * unit)
+}
+
 fn parse_font_size_keyword(value: &str) -> Option<f32> {
-    Some(match value.trim() {
+    Some(match value {
         "xx-small" => 0.7,
         "x-small" => 0.78,
         "small" => 0.86,
@@ -1359,17 +1479,6 @@ fn find_svg_image(svg: &Handle) -> Option<String> {
         pending.extend(node.children.borrow().iter().rev().cloned());
     }
     None
-}
-
-fn collect_text(node: &Handle, out: &mut String) {
-    let mut pending = vec![node.clone()];
-    while let Some(node) = pending.pop() {
-        match &node.data {
-            NodeData::Text { contents } => out.push_str(&contents.borrow()),
-            NodeData::Element { name, .. } if name.local == local_name!("br") => out.push('\n'),
-            _ => pending.extend(node.children.borrow().iter().rev().cloned()),
-        }
-    }
 }
 
 fn element_tag(node: &Handle) -> Option<String> {
@@ -1835,7 +1944,7 @@ mod tests {
             "<table><caption>Table <b>1</b></caption><tr><td>a <i>b</i></td></tr></table>",
         );
         assert_eq!(text_of(&blocks[0]), "Table 1");
-        let Block::Table(rows) = &blocks[1] else {
+        let Block::Table { rows, .. } = &blocks[1] else {
             panic!("expected table");
         };
         assert_eq!(texts(&rows[0][0]), ["a b"]);
@@ -1892,7 +2001,7 @@ mod tests {
             let nested: Vec<&Vec<Block>> = match block {
                 Block::Quote(inner) => vec![inner],
                 Block::List { items, .. } => items.iter().collect(),
-                Block::Table(rows) => rows.iter().flatten().collect(),
+                Block::Table { rows, .. } => rows.iter().flatten().collect(),
                 _ => continue,
             };
             for inner in nested {
@@ -2169,7 +2278,8 @@ mod tests {
         while let Some(node) = pending.pop() {
             if let NodeData::Element { attrs, .. } = &node.data {
                 let attrs = attrs.borrow();
-                assert!(attrs.iter().all(|a| a.name.local.as_ref() == "align"));
+                let is_used = |a: &Attribute| matches!(a.name.local.as_ref(), "align" | "id");
+                assert!(attrs.iter().all(is_used));
             }
             pending.extend(node.children.borrow().iter().cloned());
         }
@@ -2209,5 +2319,162 @@ mod tests {
                 assert!(started.elapsed() < LIMITS.time * 5, "{start}");
             }
         });
+    }
+
+    /// The blocks one after another, with anchors as `#id` and other blocks as
+    /// their text.
+    fn outline(blocks: &[Block]) -> Vec<String> {
+        let mut out = Vec::new();
+        visit(blocks, &mut |block| match block {
+            Block::Anchor(id) => out.push(format!("#{id}")),
+            Block::Paragraph { .. } | Block::Heading { .. } => out.push(text_of(block)),
+            Block::Pre(text) => out.push(text.clone()),
+            Block::Rule => out.push("rule".to_owned()),
+            Block::Image { .. } => out.push("*".to_owned()),
+            _ => {}
+        });
+        out
+    }
+
+    #[test]
+    fn ids_are_placed_before_the_block_that_carries_them() {
+        for (html, expected) in [
+            (
+                "<h1 id=a>A</h1><p>one <a id=b></a>two</p><p name=x>x</p>",
+                vec!["#a", "A", "#b", "one two", "x"],
+            ),
+            (
+                "<div>one<p id=a>two</p><a name=b id=c>three</a></div>",
+                vec!["one", "#a", "two", "#c", "#b", "three"],
+            ),
+            (
+                "<section id=a><blockquote id=b><p>x</p></blockquote></section>",
+                vec!["#a", "#b", "x"],
+            ),
+            (
+                "<ul id=a><li id=b>x</li><li id=c><p id=d>y</p></li></ul>",
+                vec!["#a", "#b", "x", "#c", "#d", "y"],
+            ),
+            (
+                "<table id=a><tr id=b><td id=c></td><td id=d>x</td></tr></table>",
+                vec!["#a", "#b", "#c", "#d", "x"],
+            ),
+            (
+                "<pre id=a>x<i id=b>y</i></pre><hr id=c><div><img id=d src=p></div>",
+                vec!["#a", "#b", "xy", "#c", "rule", "#d", "*"],
+            ),
+            // One with no block of its own goes to the next, or to the end.
+            (
+                "<a id=a></a> <p>x</p><div id=b></div>",
+                vec!["#a", "x", "#b"],
+            ),
+            // Only the first use of an id counts, and hidden ones do not.
+            (
+                "<p id=a>x</p><p id=a>y</p><p id=b style='display:none'>z</p>",
+                vec!["#a", "x", "y"],
+            ),
+        ] {
+            assert_eq!(outline(&parse_blocks(html)), expected, "{html}");
+        }
+
+        // Too deep to walk, where the content is flattened.
+        let html = format!("{}one<p id=a>two</p>", "<div>".repeat(100));
+        assert_eq!(outline(&parse_blocks(&html)), ["one", "#a", "two"]);
+    }
+
+    #[test]
+    fn ids_are_limited_in_length_and_number() {
+        let long = "x".repeat(MAX_ID_LEN);
+        let html = format!("<p id=\"\">a</p><p id={long}>b</p><p id={long}x>c</p>");
+        let expected = ["a".to_owned(), format!("#{long}"), "b".into(), "c".into()];
+        assert_eq!(outline(&parse_blocks(&html)), expected);
+
+        let html: String = (0..MAX_ANCHORS + 10)
+            .map(|i| format!("<a id={i}></a>"))
+            .collect();
+        assert_eq!(parse_blocks_within(&html, &untimed()).len(), MAX_ANCHORS);
+    }
+
+    #[test]
+    fn links_within_a_chapter_are_kept() {
+        for (href, expected) in [("#n1", Some("#n1")), ("#", None), ("", None)] {
+            let blocks = parse_blocks(&format!("<p><a href=\"{href}\">x</a></p>"));
+            assert!(
+                matches!(&all_inlines(&blocks)[0], Inline::Text { href, .. } if href.as_deref() == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn header_rows_are_counted_and_bold() {
+        let head = "<tr><th>a</th><th>b</th></tr>";
+        let body = "<tr><td>c</td><td>d</td></tr>";
+        for (table, expected) in [
+            (format!("{head}{body}"), 1),
+            (format!("{head}{head}{body}{head}"), 2),
+            (format!("<thead>{body}</thead><tbody>{body}</tbody>"), 1),
+            (format!("<thead><tr></tr>{head}</thead>{body}"), 1),
+            (format!("{body}{head}"), 0),
+            (format!("{body}<thead>{head}</thead>"), 0),
+            ("<tr><th>a</th><td>b</td></tr>".to_owned(), 0),
+        ] {
+            let blocks = parse_blocks(&format!("<table>{table}</table>"));
+            let Block::Table { header_rows, .. } = &blocks[0] else {
+                panic!("expected table");
+            };
+            assert_eq!(*header_rows, expected, "{table}");
+        }
+        // A row header is bold too, but only it.
+        let blocks = parse_blocks("<table><tr><th>a</th><td>b</td></tr></table>");
+        let bold: Vec<bool> = all_inlines(&blocks)
+            .iter()
+            .map(|i| matches!(i, Inline::Text { style, .. } if style.bold))
+            .collect();
+        assert_eq!(bold, [true, false]);
+    }
+
+    #[test]
+    fn font_sizes_are_relative_to_the_text_around_them() {
+        let scale = |html: &str| {
+            let blocks = parse_blocks(html);
+            match all_inlines(&blocks).last() {
+                Some(Inline::Text { style, .. }) => style.scale,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        for (size, expected) in [
+            ("1.5em", 1.5),
+            (" 0.8EM ", 0.8),
+            ("120%", 1.2),
+            ("1.25rem", 1.25),
+            ("larger", 1.2),
+            ("smaller", 0.85),
+            ("x-large", 1.3),
+            ("medium", 1.0),
+            ("0", 1.0),
+            ("0em", MIN_SCALE),
+            ("9em", MAX_SCALE),
+            ("1e30em", MAX_SCALE),
+            ("-2em", 1.0),
+            ("1e99em", 1.0),
+            ("nanem", 1.0),
+            ("inf%", 1.0),
+            ("em", 1.0),
+            ("12px", 1.0),
+            ("calc(1em + 2px)", 1.0),
+        ] {
+            for tag in ["p", "span", "h2"] {
+                let got = scale(&format!("<{tag} style=\"font-size:{size}\">x</{tag}>"));
+                assert!((got - expected).abs() < 1e-4, "{tag} {size}: {got}");
+            }
+        }
+        let nested = |outer: &str, inner: &str| {
+            scale(&format!(
+                "<p style=\"font-size:{outer}\"><span style=\"font-size:{inner}\">x</span></p>"
+            ))
+        };
+        assert!((nested("2em", "50%") - 1.0).abs() < 1e-4);
+        assert!((nested("0.8em", "1.5em") - 1.2).abs() < 1e-4);
+        assert!((nested("2em", "0.9rem") - 0.9).abs() < 1e-4);
     }
 }

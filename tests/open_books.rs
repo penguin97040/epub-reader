@@ -350,6 +350,16 @@ fn open_with_nav(hrefs: &[&str], nav: &str) -> epub_reader::book::Book {
 
 const PAGE: &[u8] = b"<html><body><p>Text</p></body></html>";
 
+/// The fragments of the contents entries, in reading order.
+fn fragments(nodes: &[epub_reader::book::TocNode]) -> Vec<Option<&str>> {
+    let mut out = Vec::new();
+    for node in nodes {
+        out.push(node.fragment.as_deref());
+        out.extend(fragments(&node.children));
+    }
+    out
+}
+
 /// Contents as `(depth, label, chapter)` rows, in reading order.
 fn rows(nodes: &[epub_reader::book::TocNode]) -> Vec<(usize, &str, usize)> {
     let mut out = Vec::new();
@@ -428,6 +438,31 @@ fn contents_come_from_the_nav_document_without_an_ncx() {
         rows(&book.toc),
         [(0, "Chapter One", 0), (0, "Part", 1), (1, "Two", 1)]
     );
+}
+
+#[test]
+fn contents_keep_the_place_inside_a_chapter() {
+    let long = "x".repeat(10_000);
+    let children = nav_point(3, "Inside", "ch2.xhtml#s%C4%81", "");
+    let points = nav_point(1, "One", "ch1.xhtml", "")
+        + &nav_point(2, "Part", "gone.xhtml#lost", &children)
+        + &nav_point(4, "Empty", "ch2.xhtml#", "")
+        + &nav_point(5, "Long", &format!("ch2.xhtml#{long}"), "");
+    let book = open_with_ncx(
+        &["ch1.xhtml", "ch2.xhtml"],
+        &[("ch1.xhtml", PAGE), ("ch2.xhtml", PAGE)],
+        &points,
+    );
+    // An entry that leads nowhere takes the place of the one inside it.
+    let expected = [None, Some("sā"), Some("sā"), None, None];
+    assert_eq!(fragments(&book.toc), expected);
+
+    let nav = r##"<html><body><nav epub:type="toc"><ol>
+        <li><a href="../ch1.xhtml">One</a></li>
+        <li><span>Part</span><ol><li><a href="../ch1.xhtml#s%20t">Inside</a></li></ol></li>
+    </ol></nav></body></html>"##;
+    let book = open_with_nav(&["ch1.xhtml"], nav);
+    assert_eq!(fragments(&book.toc), [None, Some("s t"), Some("s t")]);
 }
 
 #[test]
