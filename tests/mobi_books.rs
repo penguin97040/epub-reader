@@ -335,3 +335,58 @@ fn palmdoc_back_references_keep_the_rest_of_the_record() {
     .open();
     assert_eq!(book.chapters[0].html, "<p>abcabc ----------- tail</p>");
 }
+
+/// Headers shorter than 0xE4 bytes, or older than version 5, have no flags.
+#[test]
+fn flags_are_not_read_from_old_headers() {
+    // The last two bytes are extra data only if the flags are read.
+    let text = "<html><body><p>plain text</p></body></html>\0\u{1}";
+    let file = Fixture {
+        extra_flags: 0b1,
+        text: vec![text.as_bytes().to_vec()],
+        ..Fixture::default()
+    }
+    .build();
+    let start = record0(&file);
+    // The crate cannot read short headers, so look at the file it is given.
+    let keeps_text = |length: u32, version: u32| {
+        let mut file = file.clone();
+        file[start + 20..start + 24].copy_from_slice(&length.to_be_bytes());
+        file[start + 36..start + 40].copy_from_slice(&version.to_be_bytes());
+        let patched = book::patch_mobi_records(&file).expect("records are readable");
+        patched.windows(text.len()).any(|w| w == text.as_bytes())
+    };
+    assert!(keeps_text(0xE3, 6));
+    assert!(keeps_text(232, 4));
+    assert!(!keeps_text(0xE4, 5));
+}
+
+/// Record 0 may end before the flags.
+#[test]
+fn a_short_first_record_has_no_flags() {
+    let file = Fixture::default().build();
+    let start = record0(&file);
+    let mut short = file[..start + 240].to_vec();
+    short[start + 20..start + 24].copy_from_slice(&0xE4u32.to_be_bytes());
+    short[76..78].copy_from_slice(&1u16.to_be_bytes());
+    assert!(book::patch_mobi_records(&short).is_some());
+}
+
+#[test]
+fn long_titles_and_labels_are_shortened() {
+    let heading = "a".repeat(10_000);
+    let book = Fixture {
+        text: vec![format!("<h1>{heading}</h1>").into_bytes()],
+        ..Fixture::default()
+    }
+    .open();
+    assert_eq!(book.toc[0].label.chars().count(), 300);
+
+    let mut file = Fixture::default().build();
+    let start = record0(&file);
+    // Make the title run on into the text.
+    file.extend([b'a'; 2_000]);
+    file[start + 88..start + 92].copy_from_slice(&1_000u32.to_be_bytes());
+    let book = open_bytes(&file).expect("book opens");
+    assert_eq!(book.title.chars().count(), 300);
+}

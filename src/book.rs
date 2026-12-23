@@ -5,8 +5,10 @@
 //! network.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use epub::doc::{EpubDoc, NavPoint};
@@ -14,11 +16,59 @@ use html5ever::parse_document;
 use html5ever::tendril::TendrilSink;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use mobi::headers::{Compression, ExthRecord, TextEncoding};
-use percent_encoding::percent_decode_str;
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use zip::ZipArchive;
 
-/// Limits on a navigation document, which is untrusted input.
+/// Deepest level of the contents list that is kept.
 const MAX_TOC_DEPTH: usize = 32;
+/// Most entries kept in the contents list.
 const MAX_TOC_ENTRIES: usize = 10_000;
+/// Most characters kept of a title, an author or a contents label.
+const MAX_LABEL_CHARS: usize = 300;
+/// Most chapters with the same file name compared by path suffix.
+const MAX_SUFFIX_CHECKS: usize = 1_000;
+/// Deepest nesting allowed in the files the `epub` crate parses recursively.
+const MAX_PACKAGE_DEPTH: usize = 100;
+/// Most elements in one of those files, or in a navigation document.
+const MAX_PACKAGE_ELEMENTS: usize = 250_000;
+/// Most bytes of namespace declarations, counted once for every element they
+/// apply to, as the crate copies them to each one.
+const MAX_NAMESPACE_BYTES: usize = 64 * 1024 * 1024;
+/// Longest archive path of those files. The crate copies the folder part to
+/// every entry they list.
+const MAX_PACKAGE_PATH: usize = 512;
+/// Deepest nesting allowed in a chapter or a navigation document.
+const MAX_MARKUP_DEPTH: usize = 2_000;
+/// Stack for the loader thread.
+const LOADER_STACK: usize = 64 * 1024 * 1024;
+
+/// Limits on how much a book may hold. Tests use smaller ones.
+struct Limits {
+    /// Most entries in an EPUB archive.
+    entries: usize,
+    /// Most bytes one archive entry may expand to.
+    entry_bytes: u64,
+    /// Most bytes read from one book, counted after decompression.
+    total_bytes: u64,
+    /// Most bytes in the container, package and NCX files together.
+    package_bytes: usize,
+    /// Most chapters.
+    chapters: usize,
+    /// Most bytes of chapter text.
+    text_bytes: usize,
+    /// Most bytes of images. Images past this are left out.
+    image_bytes: usize,
+}
+
+const LIMITS: Limits = Limits {
+    entries: 20_000,
+    entry_bytes: 256 * 1024 * 1024,
+    total_bytes: 1024 * 1024 * 1024,
+    package_bytes: 16 * 1024 * 1024,
+    chapters: 10_000,
+    text_bytes: 256 * 1024 * 1024,
+    image_bytes: 512 * 1024 * 1024,
+};
 
 /// Shown in place of a section that cannot be read, so later sections keep
 /// their positions.
@@ -89,19 +139,44 @@ impl fmt::Display for BookError {
 
 impl std::error::Error for BookError {}
 
+fn too_large() -> BookError {
+    BookError::Unsupported("this book is too large to open safely".to_owned())
+}
+
 /// Open a book, choosing the parser from the file extension and content.
+///
+/// The work is done on a thread of its own, so that a panic in one of the
+/// parsing crates becomes an error and deep recursion has room to finish.
 pub fn open(path: &Path) -> Result<Book, BookError> {
+    on_loader_thread(|| open_with(path, &LIMITS))
+}
+
+fn on_loader_thread<T: Send>(
+    load: impl FnOnce() -> Result<T, BookError> + Send,
+) -> Result<T, BookError> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("book loader".to_owned())
+            .stack_size(LOADER_STACK)
+            .spawn_scoped(scope, load)
+            .map_err(|e| BookError::Io(e.to_string()))?
+            .join()
+            .unwrap_or_else(|_| Err(BookError::Parse("the file is damaged".to_owned())))
+    })
+}
+
+fn open_with(path: &Path, limits: &Limits) -> Result<Book, BookError> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
     match ext.as_str() {
-        "epub" | "kepub" | "kepub.epub" => open_epub(path),
-        "mobi" | "azw" | "prc" => open_mobi(path),
+        "epub" | "kepub" | "kepub.epub" => open_epub(path, limits),
+        "mobi" | "azw" | "prc" => open_mobi(path, limits),
         _ => match sniff(path)? {
-            Format::Epub => open_epub(path),
-            Format::Mobi => open_mobi(path),
+            Format::Epub => open_epub(path, limits),
+            Format::Mobi => open_mobi(path, limits),
         },
     }
 }
@@ -109,8 +184,7 @@ pub fn open(path: &Path) -> Result<Book, BookError> {
 fn sniff(path: &Path) -> Result<Format, BookError> {
     // A Palm database keeps its type and creator, `BOOKMOBI`, at bytes 60..68.
     let mut head = Vec::with_capacity(68);
-    use std::io::Read;
-    std::fs::File::open(path)
+    File::open(path)
         .and_then(|file| file.take(68).read_to_end(&mut head))
         .map_err(|e| BookError::Io(e.to_string()))?;
     if head.get(60..68) == Some(b"BOOKMOBI".as_slice()) {
@@ -125,8 +199,10 @@ fn sniff(path: &Path) -> Result<Format, BookError> {
     )))
 }
 
-fn open_epub(path: &Path) -> Result<Book, BookError> {
-    let mut doc = EpubDoc::new(path).map_err(|e| BookError::Parse(e.to_string()))?;
+fn open_epub(path: &Path, limits: &Limits) -> Result<Book, BookError> {
+    let file = File::open(path).map_err(|e| BookError::Io(e.to_string()))?;
+    let mut archive = Archive::new(BufReader::new(file), limits)?;
+    let doc = read_package(&mut archive, limits)?;
 
     let title = doc
         .get_title()
@@ -139,61 +215,52 @@ fn open_epub(path: &Path) -> Result<Book, BookError> {
             let p = m.property.to_ascii_lowercase();
             p == "creator" || p == "dc:creator" || p.ends_with(":creator")
         })
-        .map(|m| m.value.clone())
+        .map(|m| shorten(m.value.clone()))
         .filter(|v| !v.trim().is_empty());
 
-    let cover = doc.get_cover().map(|(bytes, _mime)| bytes);
-
-    let mut assets = HashMap::new();
-    let image_ids: Vec<String> = doc
-        .resources
-        .iter()
-        .filter(|(_, item)| item.mime.starts_with("image/"))
-        .map(|(id, _)| id.clone())
-        .collect();
-    for id in image_ids {
-        if let Some((bytes, _)) = doc.get_resource(&id) {
-            let key = doc
-                .resources
-                .get(&id)
-                .map(|item| archive_path(&item.path))
-                .unwrap_or_else(|| id.clone());
-            assets.insert(key, bytes);
-        }
-    }
-
-    if let Some(cover) = &cover {
-        assets.insert("cover:__".to_owned(), cover.clone());
-    }
+    let assets = read_images(&mut archive, &doc, limits)?;
 
     let mut chapters = Vec::new();
     let mut chapter_paths: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut text_left = limits.text_bytes;
     let mut readable = false;
-    let spine = doc.spine.clone();
-    for spine_item in spine.iter() {
-        let Some(item) = doc.resources.get(&spine_item.idref).cloned() else {
+    for spine_item in &doc.spine {
+        if chapters.len() == limits.chapters {
+            break;
+        }
+        let Some(item) = doc.resources.get(&spine_item.idref) else {
             continue;
         };
         let src = archive_path(&item.path);
+        // A file may be listed only once. Copies could fill the memory.
+        if seen.contains(&src) {
+            continue;
+        }
         let html = if item.mime.contains("html") || item.mime.contains("xml") {
-            match read_text(&mut doc, &spine_item.idref) {
+            match read_text(&mut archive, &item.path)? {
                 Some(content) => {
                     readable = true;
+                    check_markup(&content, Markup::Html)?;
                     content
                 }
                 None => UNREADABLE_SECTION.to_owned(),
             }
         } else if item.mime.starts_with("image/") {
             readable = true;
-            format!("<html><body><p><img src=\"{src}\" alt=\"\"/></p></body></html>")
+            // The leading slash keeps the path from being joined to `base`.
+            let href = utf8_percent_encode(&src, HREF_ESCAPES);
+            format!("<html><body><p><img src=\"/{href}\" alt=\"\"/></p></body></html>")
         } else {
             continue;
         };
+        text_left = text_left.checked_sub(html.len()).ok_or_else(too_large)?;
         chapters.push(Chapter {
             html,
             base: parent_dir(&src),
             label: None,
         });
+        seen.insert(src.clone());
         chapter_paths.push(src);
     }
 
@@ -201,13 +268,15 @@ fn open_epub(path: &Path) -> Result<Book, BookError> {
         return Err(BookError::Parse("no readable content found".to_owned()));
     }
 
-    let mut toc = flatten_toc(&doc.toc, &chapter_paths);
+    let index = ChapterIndex::new(&chapter_paths);
+    let mut entries_left = MAX_TOC_ENTRIES;
+    let mut toc = flatten_toc(&doc.toc, &index, 1, &mut entries_left);
     if toc.is_empty() {
-        toc = nav_toc(&mut doc, &chapter_paths);
+        toc = nav_toc(&mut archive, &doc, &index)?;
     }
 
     Ok(Book {
-        title,
+        title: shorten(title),
         author,
         format: Format::Epub,
         path: path.to_path_buf(),
@@ -218,13 +287,429 @@ fn open_epub(path: &Path) -> Result<Book, BookError> {
     })
 }
 
+/// Characters that would end a path early in an `href` or an attribute.
+const HREF_ESCAPES: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'&')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?');
+
+/// The cover and every image, up to the limit on image bytes.
+fn read_images<R: Read + Seek>(
+    archive: &mut Archive<R>,
+    doc: &Package,
+    limits: &Limits,
+) -> Result<HashMap<String, Vec<u8>>, BookError> {
+    let cover = doc.get_cover_id().and_then(|id| doc.resources.get(&id));
+    let mut images: Vec<&PathBuf> = doc
+        .resources
+        .values()
+        .filter(|item| item.mime.starts_with("image/"))
+        .map(|item| &item.path)
+        .collect();
+    // Keep the same images each time if they do not all fit.
+    images.sort();
+
+    let mut assets = HashMap::new();
+    let mut bytes_left = limits.image_bytes;
+    for path in cover.map(|item| &item.path).into_iter().chain(images) {
+        let key = archive_path(path);
+        if assets.contains_key(&key) || archive.declared_size(path) > bytes_left as u64 {
+            continue;
+        }
+        if let Some(bytes) = archive.read(path)?
+            && let Some(left) = bytes_left.checked_sub(bytes.len())
+        {
+            bytes_left = left;
+            assets.insert(key, bytes);
+        }
+    }
+    if let Some(bytes) = cover.and_then(|item| assets.get(&archive_path(&item.path)))
+        && bytes.len() <= bytes_left
+    {
+        assets.insert("cover:__".to_owned(), bytes.clone());
+    }
+    Ok(assets)
+}
+
+/// An EPUB archive that counts the bytes it really unpacks. The sizes in the
+/// file's own headers are not trusted.
+struct Archive<R> {
+    zip: ZipArchive<R>,
+    names: HashMap<String, usize>,
+    entry_bytes: u64,
+    bytes_left: u64,
+}
+
+impl<R: Read + Seek> Archive<R> {
+    fn new(reader: R, limits: &Limits) -> Result<Self, BookError> {
+        let zip = ZipArchive::new(reader).map_err(|e| BookError::Parse(e.to_string()))?;
+        if zip.len() > limits.entries {
+            return Err(too_large());
+        }
+        let mut names = HashMap::new();
+        for (i, name) in zip.file_names().enumerate() {
+            if let Ok(name) = name {
+                names.entry(name.into_owned()).or_insert(i);
+            }
+        }
+        Ok(Archive {
+            zip,
+            names,
+            entry_bytes: limits.entry_bytes,
+            bytes_left: limits.total_bytes,
+        })
+    }
+
+    /// Look up a path as written, then percent-decoded.
+    fn position(&self, path: &Path) -> Option<usize> {
+        let path = path.to_str()?;
+        self.names
+            .get(path)
+            .or_else(|| {
+                let decoded = percent_decode_str(path).decode_utf8().ok()?;
+                self.names.get(&*decoded)
+            })
+            .copied()
+    }
+
+    /// The size in the file's headers, which is only a hint.
+    fn declared_size(&self, path: &Path) -> u64 {
+        self.position(path)
+            .and_then(|i| self.zip.by_index_data(i).ok())
+            .map_or(0, |entry| entry.size())
+    }
+
+    /// Unpack an entry. `None` if it is missing or damaged; an error if it
+    /// goes over a limit.
+    fn read(&mut self, path: &Path) -> Result<Option<Vec<u8>>, BookError> {
+        let Some(position) = self.position(path) else {
+            return Ok(None);
+        };
+        let Ok(entry) = self.zip.by_index(position) else {
+            return Ok(None);
+        };
+        let limit = self.entry_bytes.min(self.bytes_left);
+        let mut bytes = Vec::new();
+        let result = entry.take(limit + 1).read_to_end(&mut bytes);
+        self.bytes_left = self
+            .bytes_left
+            .checked_sub(bytes.len() as u64)
+            .ok_or_else(too_large)?;
+        if bytes.len() as u64 > limit {
+            return Err(too_large());
+        }
+        Ok(result.is_ok().then_some(bytes))
+    }
+}
+
+type Package = EpubDoc<Cursor<Vec<u8>>>;
+
+/// Read the metadata, manifest, spine and NCX contents with the `epub` crate.
+///
+/// The crate has no limits, recurses once per level of nesting and panics on
+/// some paths. So it is never given the book itself, only a small archive in
+/// memory that holds the files it parses, once they have been checked.
+fn read_package<R: Read + Seek>(
+    archive: &mut Archive<R>,
+    limits: &Limits,
+) -> Result<Package, BookError> {
+    const CONTAINER: &str = "META-INF/container.xml";
+    let mut bytes_left = limits.package_bytes;
+    let mut read = |path: &str| -> Result<Option<Vec<u8>>, BookError> {
+        let Some(bytes) = archive.read(Path::new(path))? else {
+            return Ok(None);
+        };
+        bytes_left = bytes_left.checked_sub(bytes.len()).ok_or_else(too_large)?;
+        checked_xml(bytes)
+    };
+
+    let container = read(CONTAINER)?
+        .ok_or_else(|| BookError::Parse("the container file is missing or damaged".into()))?;
+    let root = root_file(&String::from_utf8_lossy(&container))
+        .filter(|root| Path::new(root).parent().is_some())
+        .ok_or_else(|| BookError::Parse("the package file is not named".into()))?;
+    if root.len() > MAX_PACKAGE_PATH {
+        return Err(too_large());
+    }
+    let package = read(&root)?
+        .ok_or_else(|| BookError::Parse("the package file is missing or damaged".into()))?;
+
+    let mut files = vec![(CONTAINER.to_owned(), container), (root, package)];
+    let doc = parse_package(&files)?;
+    for (id, item) in &doc.resources {
+        let Some(path) = item.path.to_str() else {
+            continue;
+        };
+        let is_ncx = item.mime == "application/x-dtbncx+xml"
+            || id == "ncx"
+            || path.to_ascii_lowercase().ends_with(".ncx");
+        if !is_ncx || path.len() > MAX_PACKAGE_PATH || files.iter().any(|(name, _)| name == path) {
+            continue;
+        }
+        if let Some(bytes) = read(path)? {
+            files.push((path.to_owned(), bytes));
+        }
+    }
+    if files.len() == 2 {
+        return Ok(doc);
+    }
+    parse_package(&files)
+}
+
+fn parse_package(files: &[(String, Vec<u8>)]) -> Result<Package, BookError> {
+    let failed = |e: &dyn fmt::Display| BookError::Parse(e.to_string());
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in files {
+        zip.start_file(name, options).map_err(|e| failed(&e))?;
+        zip.write_all(bytes).map_err(|e| failed(&e))?;
+    }
+    let archive = zip.finish().map_err(|e| failed(&e))?;
+    EpubDoc::from_reader(archive).map_err(|e| failed(&e))
+}
+
+/// The path of the package file, from the text of `container.xml`.
+fn root_file(container: &str) -> Option<String> {
+    let tag = Tags(container).find(|tag| {
+        tag.kind != TagKind::Close && tag.name.rsplit(':').next() == Some("rootfile")
+    })?;
+    let mut rest = &tag.text[tag.name.len()..];
+    while let Some((name, after)) = rest.split_once('=') {
+        let after = after.trim_start();
+        let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (value, after) = after[1..].split_once(quote)?;
+        if name.trim() == "full-path" {
+            return Some(value.replace("&amp;", "&"));
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Check a file before the `epub` crate parses it, and remove its byte-order
+/// mark so that the crate reads the same characters that were checked. `None`
+/// if it cannot be XML.
+fn checked_xml(bytes: Vec<u8>) -> Result<Option<Vec<u8>>, BookError> {
+    let bytes = match bytes.as_slice() {
+        [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] => decode_text(&bytes).into_bytes(),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => rest.to_vec(),
+        _ => bytes,
+    };
+    if !bytes.first().is_some_and(u8::is_ascii) || bytes.contains(&0) {
+        return Ok(None);
+    }
+    check_markup(&String::from_utf8_lossy(&bytes), Markup::Package)?;
+    Ok(Some(bytes))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Markup {
+    /// XML for the `epub` crate, so any doubt counts towards the limits.
+    Package,
+    /// A navigation document, which is read as HTML. HTML ignores the slash in
+    /// `<div/>`, so such tags count as left open.
+    Nav,
+    /// A chapter. Many books hold thousands of empty anchors, so those are not
+    /// counted, and the depth is only an estimate.
+    Html,
+}
+
+/// Refuse markup that is nested too deeply or, except in chapters, holds too
+/// many elements.
+fn check_markup(text: &str, markup: Markup) -> Result<(), BookError> {
+    let refused = |reason: &str| Err(BookError::Unsupported(reason.to_owned()));
+    let max_depth = match markup {
+        Markup::Package => MAX_PACKAGE_DEPTH,
+        Markup::Nav | Markup::Html => MAX_MARKUP_DEPTH,
+    };
+    let is_html = markup != Markup::Package;
+    // Each open element, with the size of the namespaces that apply inside it.
+    let mut open: Vec<(&str, usize)> = Vec::new();
+    let mut elements = 0;
+    let mut namespace_bytes = 0;
+    for tag in Tags(text) {
+        match tag.kind {
+            TagKind::Doctype => {
+                // An internal subset can define entities that expand to tags.
+                if !is_html && tag.text.contains(['[', '<']) {
+                    return refused("a package file defines its own XML entities");
+                }
+            }
+            TagKind::Close => {
+                let skipped = open
+                    .iter()
+                    .rev()
+                    .take_while(|(name, _)| {
+                        is_html && !name.eq_ignore_ascii_case(tag.name) && closes_itself(name)
+                    })
+                    .count();
+                // An end tag that matches nothing is ignored.
+                if let Some(at) = open.len().checked_sub(skipped + 1)
+                    && open[at].0.eq_ignore_ascii_case(tag.name)
+                {
+                    open.truncate(at);
+                }
+            }
+            TagKind::Open | TagKind::Empty => {
+                elements += 1;
+                let mut in_scope = open.last().map_or(0, |(_, bytes)| *bytes);
+                if tag.text.contains("xmlns") {
+                    in_scope += tag.text.len();
+                }
+                namespace_bytes += in_scope;
+                if markup != Markup::Html && elements > MAX_PACKAGE_ELEMENTS
+                    || markup == Markup::Package && namespace_bytes > MAX_NAMESPACE_BYTES
+                {
+                    return Err(too_large());
+                }
+                if tag.kind == TagKind::Empty && markup != Markup::Nav
+                    || is_html && is_void(tag.name)
+                {
+                    continue;
+                }
+                if is_html
+                    && closes_itself(tag.name)
+                    && open
+                        .last()
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case(tag.name))
+                {
+                    continue;
+                }
+                open.push((tag.name, in_scope));
+                if open.len() > max_depth {
+                    return refused("its markup is nested too deeply");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// HTML elements that never have an end tag.
+fn is_void(name: &str) -> bool {
+    [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ]
+    .iter()
+    .any(|void| void.eq_ignore_ascii_case(name))
+}
+
+/// HTML elements whose end tag may be left out.
+fn closes_itself(name: &str) -> bool {
+    ["p", "li", "dt", "dd", "tr", "td", "th", "option"]
+        .iter()
+        .any(|tag| tag.eq_ignore_ascii_case(name))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagKind {
+    Open,
+    Close,
+    Empty,
+    Doctype,
+}
+
+struct Tag<'a> {
+    kind: TagKind,
+    name: &'a str,
+    /// Everything from the name up to the closing bracket.
+    text: &'a str,
+}
+
+/// The tags in some markup, in order. Comments, CDATA sections and processing
+/// instructions are skipped.
+struct Tags<'a>(&'a str);
+
+impl<'a> Iterator for Tags<'a> {
+    type Item = Tag<'a>;
+
+    fn next(&mut self) -> Option<Tag<'a>> {
+        loop {
+            let rest = &self.0[self.0.find('<')? + 1..];
+            let skipped = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")]
+                .into_iter()
+                .find_map(|(start, end)| Some((rest.strip_prefix(start)?, end)));
+            if let Some((inside, end)) = skipped {
+                // Nothing more can be read if the end is missing.
+                self.0 = inside.find(end).map_or("", |i| &inside[i + end.len()..]);
+                continue;
+            }
+            let (kind, text) = if let Some(text) = rest.strip_prefix('/') {
+                (TagKind::Close, text)
+            } else if let Some(text) = rest.strip_prefix('!') {
+                (TagKind::Doctype, text)
+            } else if rest.starts_with(|c: char| c.is_whitespace() || c.is_ascii_digit()) {
+                // A stray bracket in the text.
+                self.0 = rest;
+                continue;
+            } else {
+                (TagKind::Open, rest)
+            };
+            let Some(end) = tag_end(text) else {
+                self.0 = "";
+                return None;
+            };
+            self.0 = &text[end + 1..];
+            let mut text = &text[..end];
+            let mut kind = kind;
+            if kind == TagKind::Open
+                && let Some(without_slash) = text.strip_suffix('/')
+            {
+                kind = TagKind::Empty;
+                text = without_slash;
+            }
+            let name = text
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or_default();
+            return Some(Tag { kind, name, text });
+        }
+    }
+}
+
+/// Position of the bracket that ends a tag, ignoring any in quoted values.
+fn tag_end(text: &str) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        at += text[at..].find(['>', '"', '\''])?;
+        let found = &text[at..=at];
+        if found == ">" {
+            return Some(at);
+        }
+        at += 1;
+        at += text[at..].find(found)? + 1;
+    }
+}
+
+/// Cut a label from a book to a sensible length.
+fn shorten(label: String) -> String {
+    if label.chars().nth(MAX_LABEL_CHARS).is_none() {
+        return label;
+    }
+    let mut short: String = label.chars().take(MAX_LABEL_CHARS - 1).collect();
+    short.push('…');
+    short
+}
+
 /// Read a markup resource as text. `None` if it is missing or is binary data
 /// (such as an encrypted file) rather than text.
-fn read_text<R: std::io::Read + std::io::Seek>(doc: &mut EpubDoc<R>, id: &str) -> Option<String> {
-    let (bytes, _) = doc.get_resource(id)?;
+fn read_text<R: Read + Seek>(
+    archive: &mut Archive<R>,
+    path: &Path,
+) -> Result<Option<String>, BookError> {
+    let Some(bytes) = archive.read(path)? else {
+        return Ok(None);
+    };
     let text = decode_text(&bytes);
     let invalid = text.chars().filter(|&c| c == char::REPLACEMENT_CHARACTER);
-    (invalid.count() <= text.chars().count() / 10).then_some(text)
+    Ok((invalid.count() <= text.chars().count() / 10).then_some(text))
 }
 
 /// Decode UTF-16 when there is a byte-order mark for it, otherwise UTF-8.
@@ -245,19 +730,30 @@ fn decode_utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> String {
 }
 
 /// Contents from an NCX file, as read by the `epub` crate.
-fn flatten_toc(nav: &[NavPoint], chapter_paths: &[String]) -> Vec<TocNode> {
-    nav.iter()
-        .filter_map(|point| {
-            let raw = point.content.to_string_lossy();
-            let without_frag = raw.split('#').next().unwrap_or_default();
-            let key = archive_path(Path::new(without_frag));
-            toc_node(
-                point.label.trim().to_owned(),
-                find_chapter(&key, chapter_paths),
-                flatten_toc(&point.children, chapter_paths),
-            )
-        })
-        .collect()
+fn flatten_toc(
+    nav: &[NavPoint],
+    index: &ChapterIndex,
+    depth: usize,
+    entries_left: &mut usize,
+) -> Vec<TocNode> {
+    let mut out = Vec::new();
+    for point in nav {
+        if *entries_left == 0 {
+            break;
+        }
+        *entries_left -= 1;
+
+        let raw = point.content.to_string_lossy();
+        let without_frag = raw.split('#').next().unwrap_or_default();
+        let chapter = index.find(&archive_path(Path::new(without_frag)));
+        let children = if depth < MAX_TOC_DEPTH {
+            flatten_toc(&point.children, index, depth + 1, entries_left)
+        } else {
+            Vec::new()
+        };
+        out.extend(toc_node(point.label.trim().to_owned(), chapter, children));
+    }
+    out
 }
 
 /// An entry that does not resolve itself (such as a "Part" heading) points at
@@ -265,51 +761,88 @@ fn flatten_toc(nav: &[NavPoint], chapter_paths: &[String]) -> Vec<TocNode> {
 fn toc_node(label: String, chapter: Option<usize>, children: Vec<TocNode>) -> Option<TocNode> {
     let chapter = chapter.or_else(|| children.first().map(|c| c.chapter))?;
     Some(TocNode {
-        label,
+        label: shorten(label),
         chapter,
         children,
     })
 }
 
-/// Find the chapter for a normalised path, preferring an exact match.
-fn find_chapter(key: &str, chapter_paths: &[String]) -> Option<usize> {
-    if key.is_empty() {
-        return None;
+/// Finds the chapter for a normalised path without scanning them all.
+struct ChapterIndex<'a> {
+    paths: &'a [String],
+    by_path: HashMap<&'a str, usize>,
+    by_name: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> ChapterIndex<'a> {
+    fn new(paths: &'a [String]) -> Self {
+        let mut by_path = HashMap::new();
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, path) in paths.iter().enumerate() {
+            by_path.entry(path.as_str()).or_insert(i);
+            by_name.entry(file_name(path)).or_default().push(i);
+        }
+        ChapterIndex {
+            paths,
+            by_path,
+            by_name,
+        }
     }
-    let suffix = format!("/{key}");
-    chapter_paths
-        .iter()
-        .position(|p| p == key)
-        .or_else(|| chapter_paths.iter().position(|p| p.ends_with(&suffix)))
-        .or_else(|| chapter_paths.iter().position(|p| p.file_name_eq(key)))
+
+    /// Prefers an exact match, then a path that ends with `key`, then the
+    /// first chapter with the same file name.
+    fn find(&self, key: &str) -> Option<usize> {
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(&chapter) = self.by_path.get(key) {
+            return Some(chapter);
+        }
+        // A path that ends with `key` also has its file name.
+        let same_name = self.by_name.get(file_name(key))?;
+        let suffix = format!("/{key}");
+        same_name
+            .iter()
+            .take(MAX_SUFFIX_CHECKS)
+            .find(|&&i| self.paths[i].ends_with(&suffix))
+            .or(same_name.first())
+            .copied()
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// Contents from the EPUB 3 navigation document. Empty if there is none.
-fn nav_toc<R: std::io::Read + std::io::Seek>(
-    doc: &mut EpubDoc<R>,
-    chapter_paths: &[String],
-) -> Vec<TocNode> {
-    let Some((id, path)) = doc.resources.iter().find_map(|(id, item)| {
-        let properties = item.properties.as_deref()?;
-        properties
-            .split_ascii_whitespace()
-            .any(|p| p == "nav")
-            .then(|| (id.clone(), archive_path(&item.path)))
+fn nav_toc<R: Read + Seek>(
+    archive: &mut Archive<R>,
+    doc: &Package,
+    index: &ChapterIndex,
+) -> Result<Vec<TocNode>, BookError> {
+    let Some(item) = doc.resources.values().find(|item| {
+        let properties = item.properties.as_deref().unwrap_or_default();
+        properties.split_ascii_whitespace().any(|p| p == "nav")
     }) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let Some(text) = read_text(doc, &id) else {
-        return Vec::new();
+    let Some(text) = read_text(archive, &item.path)? else {
+        return Ok(Vec::new());
     };
+    // The HTML parser slows down badly on deep nesting.
+    if check_markup(&text, Markup::Nav).is_err() {
+        return Ok(Vec::new());
+    }
     // The HTML parser does not honour XHTML's `<title/>`, which would swallow
     // the rest of the file, so start at the body.
     let body = text.find("<body").map_or(text.as_str(), |i| &text[i..]);
     let dom = parse_document(RcDom::default(), Default::default()).one(body);
     let Some(list) = find_toc_nav(&dom.document).and_then(|nav| child_element(&nav, "ol")) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
+    let path = archive_path(&item.path);
     let mut entries_left = MAX_TOC_ENTRIES;
-    nav_list(&list, &path, chapter_paths, 1, &mut entries_left)
+    Ok(nav_list(&list, &path, index, 1, &mut entries_left))
 }
 
 /// The `<nav epub:type="toc">` element. Walks with a stack, not recursion, as
@@ -344,7 +877,7 @@ fn child_element(node: &Handle, tag: &str) -> Option<Handle> {
 fn nav_list(
     list: &Handle,
     nav_path: &str,
-    chapter_paths: &[String],
+    index: &ChapterIndex,
     depth: usize,
     entries_left: &mut usize,
 ) -> Vec<TocNode> {
@@ -373,7 +906,7 @@ fn nav_list(
             } else {
                 resolve_href(&parent_dir(nav_path), href)
             };
-            find_chapter(&key, chapter_paths)
+            index.find(&key)
         });
         let label = link
             .or_else(|| child_element(item, "span"))
@@ -381,7 +914,7 @@ fn nav_list(
             .unwrap_or_default();
         let children = match child_element(item, "ol") {
             Some(sublist) if depth < MAX_TOC_DEPTH => {
-                nav_list(&sublist, nav_path, chapter_paths, depth + 1, entries_left)
+                nav_list(&sublist, nav_path, index, depth + 1, entries_left)
             }
             _ => Vec::new(),
         };
@@ -403,18 +936,14 @@ fn text_content(node: &Handle) -> String {
     collapse_ws(&out)
 }
 
-trait FileNameEq {
-    fn file_name_eq(&self, other: &str) -> bool;
-}
-
-impl FileNameEq for String {
-    fn file_name_eq(&self, other: &str) -> bool {
-        self.rsplit('/').next().unwrap_or(self) == other.rsplit('/').next().unwrap_or(other)
+fn open_mobi(path: &Path, limits: &Limits) -> Result<Book, BookError> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(limits.total_bytes + 1).read_to_end(&mut bytes))
+        .map_err(|e| BookError::Io(e.to_string()))?;
+    if bytes.len() as u64 > limits.total_bytes {
+        return Err(too_large());
     }
-}
-
-fn open_mobi(path: &Path) -> Result<Book, BookError> {
-    let bytes = std::fs::read(path).map_err(|e| BookError::Io(e.to_string()))?;
     let Some(patched) = patch_mobi_records(&bytes) else {
         // Let the crate name formats it recognises but cannot read.
         let reason = match mobi::MobiMetadata::new(&bytes) {
@@ -423,6 +952,7 @@ fn open_mobi(path: &Path) -> Result<Book, BookError> {
         };
         return Err(BookError::Parse(reason));
     };
+    drop(bytes);
     let mobi = mobi::Mobi::new(&patched).map_err(|e| BookError::Parse(e.to_string()))?;
 
     if !matches!(mobi.encryption(), mobi::headers::Encryption::No) {
@@ -431,7 +961,7 @@ fn open_mobi(path: &Path) -> Result<Book, BookError> {
         ));
     }
 
-    let raw = mobi_text(&mobi)?;
+    let raw = mobi_text(&mobi, limits)?;
     let html = strip_record_preamble(&raw);
     if html.trim().is_empty() {
         return Err(BookError::Parse("no readable content found".to_owned()));
@@ -442,6 +972,7 @@ fn open_mobi(path: &Path) -> Result<Book, BookError> {
     let first_image = mobi.metadata.mobi.first_image_index as usize;
     let mut assets = HashMap::new();
     let mut first_key = None;
+    let mut bytes_left = limits.image_bytes;
     for (offset, record) in mobi
         .raw_records()
         .records()
@@ -452,6 +983,10 @@ fn open_mobi(path: &Path) -> Result<Book, BookError> {
         if !looks_like_image(record.content) {
             continue;
         }
+        let Some(left) = bytes_left.checked_sub(record.content.len()) else {
+            continue;
+        };
+        bytes_left = left;
         let key = recindex_key(offset);
         first_key.get_or_insert_with(|| key.clone());
         assets.insert(key, record.content.to_vec());
@@ -460,6 +995,7 @@ fn open_mobi(path: &Path) -> Result<Book, BookError> {
     let cover = mobi_cover_offset(&mobi)
         .and_then(|offset| assets.get(&recindex_key(offset)))
         .or_else(|| assets.get(first_key.as_ref()?))
+        .filter(|bytes| bytes.len() <= bytes_left)
         .cloned();
     if let Some(bytes) = cover {
         assets.insert("cover:__".to_owned(), bytes);
@@ -473,9 +1009,9 @@ fn open_mobi(path: &Path) -> Result<Book, BookError> {
             t
         }
     };
-    let author = mobi.author().filter(|a| !a.trim().is_empty());
+    let author = mobi.author().map(shorten).filter(|a| !a.trim().is_empty());
 
-    let chapters = split_mobi_chapters(html);
+    let chapters = split_mobi_chapters(html, limits.chapters);
     if chapters.is_empty() {
         return Err(BookError::Parse("no readable content found".to_owned()));
     }
@@ -496,7 +1032,7 @@ fn open_mobi(path: &Path) -> Result<Book, BookError> {
     let chapter_paths: Vec<String> = Vec::new();
 
     Ok(Book {
-        title,
+        title: shorten(title),
         author,
         format: Format::Mobi,
         path: path.to_path_buf(),
@@ -521,12 +1057,10 @@ fn mobi_cover_offset(mobi: &mobi::Mobi) -> Option<usize> {
 
 /// Most text one PalmDOC record may expand to. The nominal size is 4096 bytes.
 const MOBI_RECORD_CAP: usize = 64 * 1024;
-/// Most text a whole MOBI file may hold.
-const MOBI_TEXT_CAP: usize = 256 * 1024 * 1024;
 
 /// Read the text records. A character can be split across two records, so the
 /// bytes are joined before they are decoded.
-fn mobi_text(mobi: &mobi::Mobi) -> Result<String, BookError> {
+fn mobi_text(mobi: &mobi::Mobi, limits: &Limits) -> Result<String, BookError> {
     let compressed = match mobi.compression() {
         Compression::No => false,
         Compression::PalmDoc => true,
@@ -541,7 +1075,7 @@ fn mobi_text(mobi: &mobi::Mobi) -> Result<String, BookError> {
         .range(mobi.readable_records_range())
         .iter()
         .map(|record| record.content);
-    let bytes = join_text_records(records, compressed, MOBI_TEXT_CAP)
+    let bytes = join_text_records(records, compressed, limits.text_bytes)
         .ok_or_else(|| BookError::Unsupported("this book holds too much text".to_owned()))?;
     Ok(match mobi.text_encoding() {
         TextEncoding::CP1252 => decode_windows_1252(&bytes),
@@ -694,7 +1228,9 @@ pub fn patch_mobi_records(bytes: &[u8]) -> Option<Vec<u8>> {
     let text_records = usize::from(be_u16(&header, 8)?);
     let first_non_book = be_u32(&header, 80)? as usize;
     let first_content = usize::from(be_u16(&header, 192)?);
-    let extra_flags = be_u16(&header, 242)?;
+    // Older headers end before the flags, and hold something else there.
+    let has_flags = be_u32(&header, 20)? >= 0xE4 && be_u32(&header, 36)? >= 5;
+    let extra_flags = be_u16(&header, 242).filter(|_| has_flags).unwrap_or(0);
     let mut text_end = first_non_book.min(num);
     if text_records > 0 {
         // Padding and index records can sit between the text and that index.
@@ -782,12 +1318,15 @@ fn strip_record_preamble(html: &str) -> &str {
 }
 
 /// Classic MOBI marks section breaks with `<mbp:pagebreak/>`; each section
-/// becomes a chapter so the contents list and progress stay useful.
-fn split_mobi_chapters(html: &str) -> Vec<Chapter> {
+/// becomes a chapter so the contents list and progress stay useful. Past `max`
+/// chapters, the rest of the text stays together in the last one.
+fn split_mobi_chapters(html: &str, max: usize) -> Vec<Chapter> {
     let lower = html.to_ascii_lowercase();
     let mut chapters = Vec::new();
     let mut start = 0;
-    while let Some(found) = lower[start..].find("<mbp:pagebreak") {
+    while chapters.len() + 1 < max
+        && let Some(found) = lower[start..].find("<mbp:pagebreak")
+    {
         let pos = start + found;
         chapters.push(mobi_chapter(&html[start..pos]));
         start = html[pos..].find('>').map_or(html.len(), |i| pos + i + 1);
@@ -826,9 +1365,14 @@ fn first_heading(html: &str) -> Option<String> {
             continue;
         };
         let text = &html[start + gt + 1..start + gt + close];
-        let cleaned = collapse_ws(&decode_entities(&strip_tags(text)));
+        // Enough to fill the label even if every character is an entity.
+        let start_of_text: String = strip_tags(text)
+            .chars()
+            .take(MAX_LABEL_CHARS * 16)
+            .collect();
+        let cleaned = collapse_ws(&decode_entities(&start_of_text));
         if !cleaned.is_empty() {
-            return Some(cleaned);
+            return Some(shorten(cleaned));
         }
     }
     None
@@ -967,14 +1511,15 @@ mod tests {
     #[test]
     fn find_chapter_prefers_an_exact_path() {
         let paths = ["x/p/a.xhtml".to_owned(), "p/a.xhtml".to_owned()];
-        assert_eq!(find_chapter("p/a.xhtml", &paths), Some(1));
-        assert_eq!(find_chapter("", &paths), None);
+        let index = ChapterIndex::new(&paths);
+        assert_eq!(index.find("p/a.xhtml"), Some(1));
+        assert_eq!(index.find(""), None);
     }
 
     #[test]
     fn mobi_split_uses_pagebreaks() {
         let html = "<html><body><h1>One</h1>text<mbp:pagebreak/><h2>Two</h2>more<mbp:pagebreak/></body></html>";
-        let chapters = split_mobi_chapters(html);
+        let chapters = split_mobi_chapters(html, usize::MAX);
         assert_eq!(chapters.len(), 2);
         assert_eq!(chapters[0].label.as_deref(), Some("One"));
         assert_eq!(chapters[1].label.as_deref(), Some("Two"));
@@ -982,7 +1527,7 @@ mod tests {
 
     #[test]
     fn mobi_split_keeps_single_chapter_without_breaks() {
-        let chapters = split_mobi_chapters("<html><body><p>hello</p></body></html>");
+        let chapters = split_mobi_chapters("<html><body><p>hello</p></body></html>", usize::MAX);
         assert_eq!(chapters.len(), 1);
         assert!(chapters[0].html.contains("hello"));
     }
@@ -1042,7 +1587,7 @@ mod tests {
         let html: String = (0..COUNT)
             .map(|i| format!("<h1>Part {i}</h1>āé<MBP:PageBreak />"))
             .collect();
-        let chapters = split_mobi_chapters(&html);
+        let chapters = split_mobi_chapters(&html, usize::MAX);
         assert_eq!(chapters.len(), COUNT);
         for (i, chapter) in chapters.iter().enumerate() {
             assert_eq!(chapter.html, format!("<h1>Part {i}</h1>āé"));
@@ -1051,7 +1596,7 @@ mod tests {
 
     #[test]
     fn mobi_split_handles_an_unclosed_pagebreak() {
-        let chapters = split_mobi_chapters("one<mbp:pagebreak two");
+        let chapters = split_mobi_chapters("one<mbp:pagebreak two", usize::MAX);
         assert_eq!(chapters.len(), 1);
         assert_eq!(chapters[0].html, "one");
     }
@@ -1141,5 +1686,254 @@ mod tests {
         assert!(text.contains("\u{7F}€\u{81}‚"));
         assert!(text.contains("žŸ\u{A0}¡"));
         assert!(text.ends_with("þÿ"));
+    }
+
+    const PAGE: &str = "<html><body><p>Text</p></body></html>";
+
+    fn container(root: &str) -> String {
+        format!(r#"<container><rootfiles><rootfile full-path="{root}"/></rootfiles></container>"#)
+    }
+
+    fn package(manifest: &str, spine: &str) -> String {
+        format!(
+            r#"<package version="2.0"><metadata/><manifest>{manifest}</manifest><spine toc="ncx">{spine}</spine></package>"#
+        )
+    }
+
+    fn open_files(files: &[(&str, &str)], limits: &Limits) -> Result<Book, BookError> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, text) in files {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.epub");
+        std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+        on_loader_thread(|| open_with(&path, limits))
+    }
+
+    /// Open a book with these files in `OEBPS/`, listed as `f0`, `f1` and so
+    /// on, with every page in the spine.
+    fn open_listed(files: &[(&str, &str)], limits: &Limits) -> Result<Book, BookError> {
+        let mut manifest = String::new();
+        let mut spine = String::new();
+        for (i, (name, _)) in files.iter().enumerate() {
+            let mime = if name.ends_with(".png") {
+                "image/png"
+            } else {
+                spine += &format!(r#"<itemref idref="f{i}"/>"#);
+                "application/xhtml+xml"
+            };
+            manifest += &format!(r#"<item id="f{i}" href="{name}" media-type="{mime}"/>"#);
+        }
+        let container = container("OEBPS/c.opf");
+        let package = package(&manifest, &spine);
+        let names: Vec<String> = files.iter().map(|(n, _)| format!("OEBPS/{n}")).collect();
+        let mut all = vec![
+            ("META-INF/container.xml", container.as_str()),
+            ("OEBPS/c.opf", package.as_str()),
+        ];
+        all.extend(
+            names
+                .iter()
+                .zip(files)
+                .map(|(n, (_, text))| (n.as_str(), *text)),
+        );
+        open_files(&all, limits)
+    }
+
+    fn is_too_large(result: Result<Book, BookError>) -> bool {
+        matches!(result, Err(BookError::Unsupported(reason)) if reason.contains("too large"))
+    }
+
+    #[test]
+    fn a_panic_while_loading_is_an_error() {
+        let result: Result<(), _> = on_loader_thread(|| panic!("expected by this test"));
+        assert!(matches!(result, Err(BookError::Parse(_))));
+    }
+
+    #[test]
+    fn package_file_must_be_named_and_present() {
+        for root in ["", "/", "gone.opf"] {
+            let files = [("META-INF/container.xml", &*container(root))];
+            match open_files(&files, &LIMITS) {
+                Err(BookError::Parse(reason)) => {
+                    assert!(reason.starts_with("the package file is"), "{reason}");
+                }
+                other => panic!("{root:?}: {other:?}"),
+            }
+        }
+        assert!(open_files(&[("a", "b")], &LIMITS).is_err());
+    }
+
+    #[test]
+    fn unpacked_bytes_are_limited() {
+        let long = format!("<html><body><p>{}</p></body></html>", "a".repeat(5_000));
+        let files = [("a.xhtml", long.as_str()), ("b.xhtml", long.as_str())];
+        assert_eq!(open_listed(&files, &LIMITS).unwrap().chapters.len(), 2);
+        for limits in [
+            Limits {
+                entry_bytes: 4_000,
+                ..LIMITS
+            },
+            Limits {
+                total_bytes: 9_000,
+                ..LIMITS
+            },
+            Limits {
+                text_bytes: 9_000,
+                ..LIMITS
+            },
+            Limits {
+                package_bytes: 100,
+                ..LIMITS
+            },
+            Limits {
+                entries: 3,
+                ..LIMITS
+            },
+        ] {
+            assert!(is_too_large(open_listed(&files, &limits)));
+        }
+    }
+
+    #[test]
+    fn images_past_the_limit_are_left_out() {
+        let image = "x".repeat(1_000);
+        let files = [
+            ("a.xhtml", PAGE),
+            ("1.png", image.as_str()),
+            ("2.png", image.as_str()),
+            ("3.png", "small"),
+        ];
+        let limits = Limits {
+            image_bytes: 1_500,
+            ..LIMITS
+        };
+        let book = open_listed(&files, &limits).unwrap();
+        let mut keys: Vec<&str> = book.assets.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["OEBPS/1.png", "OEBPS/3.png"]);
+    }
+
+    #[test]
+    fn chapters_are_limited_and_not_repeated() {
+        let files = [("a.xhtml", PAGE), ("b.xhtml", PAGE), ("c.xhtml", PAGE)];
+        let limits = Limits {
+            chapters: 2,
+            ..LIMITS
+        };
+        assert_eq!(open_listed(&files, &limits).unwrap().chapters.len(), 2);
+
+        let manifest = r#"<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+            <item id="b" href="a.xhtml" media-type="application/xhtml+xml"/>"#;
+        let spine = r#"<itemref idref="a"/><itemref idref="a"/><itemref idref="b"/>"#;
+        let files = [
+            ("META-INF/container.xml", &*container("c.opf")),
+            ("c.opf", &*package(manifest, spine)),
+            ("a.xhtml", PAGE),
+        ];
+        assert_eq!(
+            open_files(&files, &LIMITS).unwrap().chapter_paths,
+            ["a.xhtml"]
+        );
+    }
+
+    fn package_check(text: &str) -> Result<(), BookError> {
+        check_markup(text, Markup::Package)
+    }
+
+    #[test]
+    fn package_nesting_is_limited() {
+        let nested = |n: usize| format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+        assert!(package_check(&nested(MAX_PACKAGE_DEPTH)).is_ok());
+        assert!(package_check(&nested(MAX_PACKAGE_DEPTH + 1)).is_err());
+        assert!(package_check(&"<a b='>'/><c></c>".repeat(500)).is_ok());
+        // None of these hide the nesting.
+        for tag in [
+            "<a b='</a>'>",
+            "<a b=\"/\">",
+            "<a><!--></a>-->",
+            "<a><![CDATA[</a>]]>",
+            "<p>",
+            "<br>",
+        ] {
+            assert!(package_check(&tag.repeat(500)).is_err(), "{tag}");
+        }
+        // Tags inside comments and the like do not count.
+        for text in ["<!--<a>-->", "<![CDATA[<a>]]>", "<?x <a>?>"] {
+            assert!(package_check(&text.repeat(500)).is_ok(), "{text}");
+        }
+    }
+
+    #[test]
+    fn package_files_may_not_define_entities() {
+        let plain = r#"<!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" "ncx-2005-1.dtd"><ncx/>"#;
+        assert!(package_check(plain).is_ok());
+        let subset = r#"<!DOCTYPE ncx [<!ENTITY a "<b><b><b>">]><ncx>&a;</ncx>"#;
+        assert!(package_check(subset).is_err());
+    }
+
+    #[test]
+    fn package_elements_and_namespaces_are_limited() {
+        assert!(package_check(&"<a/>".repeat(MAX_PACKAGE_ELEMENTS)).is_ok());
+        assert!(package_check(&"<a/>".repeat(MAX_PACKAGE_ELEMENTS + 1)).is_err());
+        let long = "x".repeat(MAX_NAMESPACE_BYTES / 1_000);
+        let children = "<b/>".repeat(1_000);
+        assert!(package_check(&format!("<a xmlns='{long}'>{children}</a>")).is_err());
+        assert!(package_check(&format!("<a title='{long}'>{children}</a>")).is_ok());
+    }
+
+    #[test]
+    fn chapter_nesting_ignores_tags_html_leaves_open() {
+        let check = |text: String| check_markup(&text, Markup::Html);
+        assert!(check("<p>one<br>two<img src='a'>".repeat(5_000)).is_ok());
+        assert!(check("<div><p>text</div>".repeat(5_000)).is_ok());
+        assert!(check("1 < 2 ".repeat(5_000)).is_ok());
+        assert!(check("<a id='x'/>".repeat(5_000)).is_ok());
+        assert!(check("<div>".repeat(MAX_MARKUP_DEPTH + 1)).is_err());
+    }
+
+    #[test]
+    fn package_files_in_utf_16_are_checked_too() {
+        let text = "<a>".repeat(MAX_PACKAGE_DEPTH + 1);
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        assert!(checked_xml(bytes.clone()).is_err());
+        // Without its mark it is not read at all.
+        assert!(checked_xml(bytes.split_off(2)).unwrap().is_none());
+        assert!(checked_xml(Vec::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn labels_are_shortened_between_characters() {
+        let exact = "ā".repeat(MAX_LABEL_CHARS);
+        assert_eq!(shorten(exact.clone()), exact);
+        let short = shorten(exact + "ā");
+        assert_eq!(short.chars().count(), MAX_LABEL_CHARS);
+        assert!(short.ends_with("ā…"));
+        let heading = format!("<h1>{}</h1>", "&amp;".repeat(5_000));
+        assert_eq!(
+            first_heading(&heading).unwrap().chars().count(),
+            MAX_LABEL_CHARS
+        );
+    }
+
+    #[test]
+    fn find_chapter_falls_back_to_suffix_then_file_name() {
+        let paths = ["a/x.xhtml", "b/c/x.xhtml", "d/c/x.xhtml"].map(str::to_owned);
+        let index = ChapterIndex::new(&paths);
+        assert_eq!(index.find("c/x.xhtml"), Some(1));
+        assert_eq!(index.find("gone/x.xhtml"), Some(0));
+        assert_eq!(index.find("x.xhtml"), Some(0));
+        assert_eq!(index.find("y.xhtml"), None);
+    }
+
+    #[test]
+    fn mobi_split_stops_at_the_limit() {
+        let chapters = split_mobi_chapters("a<mbp:pagebreak/>b<mbp:pagebreak/>c", 2);
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[1].html, "b<mbp:pagebreak/>c");
     }
 }

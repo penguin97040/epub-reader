@@ -432,10 +432,15 @@ fn contents_come_from_the_nav_document_without_an_ncx() {
 
 #[test]
 fn nav_contents_are_limited_in_depth_and_size() {
-    let deep = "<li><a href=\"../ch1.xhtml\">deep</a><ol>".repeat(5_000);
+    let deep = "<li><a href=\"../ch1.xhtml\">deep</a><ol>".repeat(900);
     let nav = format!(r#"<html><body><nav epub:type="toc"><ol>{deep}</ol></nav></body></html>"#);
     let book = open_with_nav(&["ch1.xhtml"], &nav);
     assert_eq!(rows(&book.toc).len(), 32);
+
+    for tag in ["<div>", "<div/>"] {
+        let nav = format!("<html><body>{}", tag.repeat(100_000));
+        assert!(open_with_nav(&["ch1.xhtml"], &nav).toc.is_empty());
+    }
 
     let wide = "<li><a href=\"../ch1.xhtml\">wide</a></li>".repeat(10_050);
     let nav = format!(r#"<html><body><nav epub:type="toc"><ol>{wide}</ol></nav></body></html>"#);
@@ -528,4 +533,94 @@ fn recognises_books_without_a_usual_extension() {
     write_epub(&path);
     let book = epub_reader::book::open(&path).expect("EPUB opens");
     assert_eq!(book.format, epub_reader::book::Format::Epub);
+}
+
+/// Try to open a one-page EPUB 2 with this title and this NCX file.
+fn try_ncx(
+    title: &str,
+    ncx: &str,
+) -> Result<epub_reader::book::Book, epub_reader::book::BookError> {
+    let (mut manifest, spine) = chapter_items(&["ch1.xhtml"]);
+    manifest.push_str(r#"<item id="ncx" href="toc.xml" media-type="text/xml"/>"#);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    let files = [("ch1.xhtml", PAGE), ("toc.xml", ncx.as_bytes())];
+    write_custom_epub(&path, "2.0", title, &manifest, &spine, &files);
+    epub_reader::book::open(&path)
+}
+
+#[test]
+fn deeply_nested_files_are_refused() {
+    let deep = "<a>".repeat(50_000);
+    assert!(try_ncx("T", &format!("<ncx><navMap>{deep}")).is_err());
+    assert!(try_ncx(&deep, "<ncx/>").is_err());
+
+    let (manifest, spine) = chapter_items(&["ch1.xhtml"]);
+    let page = format!("<html><body>{}", "<div>".repeat(50_000));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    let files = [("ch1.xhtml", page.as_bytes())];
+    write_custom_epub(&path, "2.0", "T", &manifest, &spine, &files);
+    assert!(epub_reader::book::open(&path).is_err());
+}
+
+#[test]
+fn a_damaged_ncx_does_not_stop_the_book() {
+    for ncx in ["", "not XML", "\u{0}\u{1}", "<ncx><navMap>"] {
+        let book = try_ncx("T", ncx).expect("book opens");
+        assert!(book.toc.is_empty());
+    }
+}
+
+#[test]
+fn ncx_contents_are_limited_in_depth_and_size() {
+    let open = |points: &str| {
+        try_ncx("T", &format!("<ncx><navMap>{points}</navMap></ncx>")).expect("book opens")
+    };
+    let deep = (0..60).fold(String::new(), |inner, i| {
+        nav_point(i, "deep", "ch1.xhtml", &inner)
+    });
+    assert_eq!(rows(&open(&deep).toc).len(), 32);
+
+    // The names match nothing until the last step of the search.
+    let wide: String = (0..10_050)
+        .map(|i| nav_point(i, "wide", "x/ch1.xhtml", ""))
+        .collect();
+    assert_eq!(open(&wide).toc.len(), 10_000);
+}
+
+#[test]
+fn long_titles_and_labels_are_shortened() {
+    let long = "ā".repeat(100_000);
+    let ncx = format!(
+        "<ncx><navMap>{}</navMap></ncx>",
+        nav_point(1, &long, "ch1.xhtml", "")
+    );
+    let book = try_ncx(&long, &ncx).expect("book opens");
+    for text in [&book.title, &book.toc[0].label] {
+        assert_eq!(text.chars().count(), 300);
+        assert!(text.ends_with('…'));
+    }
+}
+
+#[test]
+fn an_image_in_the_spine_resolves_to_its_asset() {
+    let manifest = r#"<item id="p" href="img/a%20%26b.png" media-type="image/png"/>"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    let files = [("img/a &b.png", TINY_PNG)];
+    write_custom_epub(
+        &path,
+        "2.0",
+        "T",
+        manifest,
+        r#"<itemref idref="p"/>"#,
+        &files,
+    );
+    let book = epub_reader::book::open(&path).expect("book opens");
+    let chapter = &book.chapters[0];
+    let src = chapter.html.split('"').nth(1).unwrap();
+    assert_eq!(src, "/OEBPS/img/a%20%26b.png");
+    let key = epub_reader::book::resolve_href(&chapter.base, src);
+    assert!(book.assets.contains_key(&key), "{key}");
 }
