@@ -4,6 +4,7 @@
 //! malformed or encrypted files instead of panicking, and never touches the
 //! network.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use epub::doc::{EpubDoc, NavPoint};
 use html5ever::parse_document;
 use html5ever::tendril::TendrilSink;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use mobi::headers::{Compression, ExthRecord, TextEncoding};
 use percent_encoding::percent_decode_str;
 
 /// Limits on a navigation document, which is untrusted input.
@@ -413,8 +415,15 @@ impl FileNameEq for String {
 
 fn open_mobi(path: &Path) -> Result<Book, BookError> {
     let bytes = std::fs::read(path).map_err(|e| BookError::Io(e.to_string()))?;
-    let mobi =
-        mobi::Mobi::new(patch_mobi_records(bytes)).map_err(|e| BookError::Parse(e.to_string()))?;
+    let Some(patched) = patch_mobi_records(&bytes) else {
+        // Let the crate name formats it recognises but cannot read.
+        let reason = match mobi::MobiMetadata::new(&bytes) {
+            Err(e) => e.to_string(),
+            Ok(_) => "the record table is damaged".to_owned(),
+        };
+        return Err(BookError::Parse(reason));
+    };
+    let mobi = mobi::Mobi::new(&patched).map_err(|e| BookError::Parse(e.to_string()))?;
 
     if !matches!(mobi.encryption(), mobi::headers::Encryption::No) {
         return Err(BookError::Unsupported(
@@ -422,24 +431,37 @@ fn open_mobi(path: &Path) -> Result<Book, BookError> {
         ));
     }
 
-    let raw = mobi.content_as_string_lossy();
+    let raw = mobi_text(&mobi)?;
     let html = strip_record_preamble(&raw);
     if html.trim().is_empty() {
         return Err(BookError::Parse("no readable content found".to_owned()));
     }
 
+    // Markup counts every record from the first image record, starting at one,
+    // so records that are not images still use up a number.
     let first_image = mobi.metadata.mobi.first_image_index as usize;
     let mut assets = HashMap::new();
-    for (offset, record) in mobi.image_records().iter().enumerate() {
+    let mut first_key = None;
+    for (offset, record) in mobi
+        .raw_records()
+        .records()
+        .iter()
+        .skip(first_image)
+        .enumerate()
+    {
         if !looks_like_image(record.content) {
             continue;
         }
-        let index = first_image + offset;
-        let key = format!("recindex:{:06}", index);
+        let key = recindex_key(offset);
+        first_key.get_or_insert_with(|| key.clone());
         assets.insert(key, record.content.to_vec());
     }
 
-    if let Some(bytes) = assets.get(&format!("recindex:{first_image:06}")).cloned() {
+    let cover = mobi_cover_offset(&mobi)
+        .and_then(|offset| assets.get(&recindex_key(offset)))
+        .or_else(|| assets.get(first_key.as_ref()?))
+        .cloned();
+    if let Some(bytes) = cover {
         assets.insert("cover:__".to_owned(), bytes);
     }
 
@@ -485,8 +507,138 @@ fn open_mobi(path: &Path) -> Result<Book, BookError> {
     })
 }
 
-/// `mobi-rs` classifies any record that is not a known index record as an
-/// image, so check the magic bytes ourselves before trusting a record.
+/// Asset key for the image record `offset` places after the first one.
+fn recindex_key(offset: usize) -> String {
+    format!("recindex:{:06}", offset.saturating_add(1))
+}
+
+/// Position of the cover, counted from the first image record, if the
+/// metadata names one.
+fn mobi_cover_offset(mobi: &mobi::Mobi) -> Option<usize> {
+    let values = mobi.metadata.exth_record(ExthRecord::CoverOffset)?;
+    be_u32(values.first()?, 0).map(|offset| offset as usize)
+}
+
+/// Most text one PalmDOC record may expand to. The nominal size is 4096 bytes.
+const MOBI_RECORD_CAP: usize = 64 * 1024;
+/// Most text a whole MOBI file may hold.
+const MOBI_TEXT_CAP: usize = 256 * 1024 * 1024;
+
+/// Read the text records. A character can be split across two records, so the
+/// bytes are joined before they are decoded.
+fn mobi_text(mobi: &mobi::Mobi) -> Result<String, BookError> {
+    let compressed = match mobi.compression() {
+        Compression::No => false,
+        Compression::PalmDoc => true,
+        Compression::Huff => {
+            return Err(BookError::Unsupported(
+                "this MOBI file uses Huffman compression, which this app cannot read".to_owned(),
+            ));
+        }
+    };
+    let raw = mobi.raw_records();
+    let records = raw
+        .range(mobi.readable_records_range())
+        .iter()
+        .map(|record| record.content);
+    let bytes = join_text_records(records, compressed, MOBI_TEXT_CAP)
+        .ok_or_else(|| BookError::Unsupported("this book holds too much text".to_owned()))?;
+    Ok(match mobi.text_encoding() {
+        TextEncoding::CP1252 => decode_windows_1252(&bytes),
+        TextEncoding::UTF8 | TextEncoding::Unknown(_) => {
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    })
+}
+
+/// Returns `None` if the text would grow past `cap` bytes.
+fn join_text_records<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    compressed: bool,
+    cap: usize,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for record in records {
+        let text = if compressed {
+            Cow::Owned(decompress_palmdoc(record))
+        } else {
+            Cow::Borrowed(record)
+        };
+        if text.len() > cap.saturating_sub(out.len()) {
+            return None;
+        }
+        out.extend_from_slice(&text);
+    }
+    Some(out)
+}
+
+/// Decompress one PalmDOC record, up to `MOBI_RECORD_CAP` bytes. `mobi-rs` has
+/// a decoder, but it can drop the rest of a record at a back-reference and
+/// cuts overlapping copies short. Back-references that point outside the
+/// record's own text are skipped.
+fn decompress_palmdoc(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len().min(MOBI_RECORD_CAP));
+    let mut input = data.iter().copied();
+    while out.len() < MOBI_RECORD_CAP {
+        let Some(byte) = input.next() else {
+            break;
+        };
+        match byte {
+            // The next one to eight bytes are literal.
+            0x01..=0x08 => out.extend(input.by_ref().take(usize::from(byte))),
+            0x00 | 0x09..=0x7F => out.push(byte),
+            // Two bytes: a marker, an 11-bit distance and a 3-bit length.
+            0x80..=0xBF => {
+                let Some(low) = input.next() else {
+                    break;
+                };
+                let pair = u16::from_be_bytes([byte & 0x3F, low]);
+                let distance = usize::from(pair >> 3);
+                let length = usize::from(pair & 7) + 3;
+                if distance == 0 {
+                    continue;
+                }
+                // The copy may overlap the text it is adding.
+                for _ in 0..length {
+                    let Some(&copied) = out
+                        .len()
+                        .checked_sub(distance)
+                        .and_then(|from| out.get(from))
+                    else {
+                        break;
+                    };
+                    out.push(copied);
+                }
+            }
+            // A space and a character.
+            0xC0..=0xFF => out.extend([b' ', byte ^ 0x80]),
+        }
+    }
+    out.truncate(MOBI_RECORD_CAP);
+    out
+}
+
+fn decode_windows_1252(bytes: &[u8]) -> String {
+    /// Characters for 0x80 to 0x9F; the rest match Unicode. Unassigned bytes
+    /// keep their own value.
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž',
+        '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}',
+        'ž', 'Ÿ',
+    ];
+    bytes
+        .iter()
+        .map(|&byte| {
+            usize::from(byte)
+                .checked_sub(0x80)
+                .and_then(|i| HIGH.get(i).copied())
+                .unwrap_or(char::from(byte))
+        })
+        .collect()
+}
+
+/// `mobi-rs` offers any record that is not a known index record as an image,
+/// so check the magic bytes ourselves before trusting a record.
 fn looks_like_image(bytes: &[u8]) -> bool {
     matches!(
         bytes,
@@ -498,64 +650,126 @@ fn looks_like_image(bytes: &[u8]) -> bool {
     )
 }
 
-/// `mobi-rs` reads the readable record range as `first_content..first_non_book`
-/// but its range helper treats the end as one record early, so the last text
-/// record of a book is dropped. Rewriting the header in memory (bumping the
-/// first non-book index and appending a dummy trailing record) makes the
-/// crate return every text record without touching the file on disk.
-pub fn patch_mobi_records(bytes: Vec<u8>) -> Vec<u8> {
-    const LIST: usize = 78;
-    if bytes.len() < LIST + 2 {
-        return bytes;
-    }
-    let num = u16::from_be_bytes([bytes[76], bytes[77]]) as usize;
-    if num == 0 || bytes.len() < LIST + num * 8 + 2 {
-        return bytes;
-    }
-    let data_start = LIST + num * 8 + 2;
-    let rec0 = u32::from_be_bytes([
-        bytes[LIST],
-        bytes[LIST + 1],
-        bytes[LIST + 2],
-        bytes[LIST + 3],
-    ]) as usize;
-    let fnb_at = rec0 + 80;
-    let fc_at = rec0 + 192;
-    if fnb_at + 4 > bytes.len() || fc_at + 2 > bytes.len() || rec0 < data_start {
-        return bytes;
-    }
-    let fnb = u32::from_be_bytes([
-        bytes[fnb_at],
-        bytes[fnb_at + 1],
-        bytes[fnb_at + 2],
-        bytes[fnb_at + 3],
-    ]);
-    let fc = u16::from_be_bytes([bytes[fc_at], bytes[fc_at + 1]]) as u32;
-    let num_u32 = num as u32;
-    let new_fnb = if fnb == 0xFFFF_FFFF {
-        num_u32 + 1
-    } else {
-        fnb.min(num_u32).max(fc + 1) + 1
-    };
+fn be_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    let raw = bytes.get(at..at.checked_add(2)?)?;
+    Some(u16::from_be_bytes(raw.try_into().ok()?))
+}
 
-    let mut out = Vec::with_capacity(bytes.len() + 8 + 4);
-    out.extend_from_slice(&bytes[..76]);
-    out.extend_from_slice(&(num_u32 as u16 + 1).to_be_bytes());
+fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let raw = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_be_bytes(raw.try_into().ok()?))
+}
+
+/// Rebuild a MOBI file in memory so `mobi-rs` reads it correctly. The file on
+/// disk is not touched. Returns `None` if the record table is unusable.
+///
+/// - The crate's range helper treats the end of the text as one record early,
+///   which drops the last text record. Bumping the first non-book index and
+///   appending a dummy trailing record makes it return every one.
+/// - The crate ignores the extra data that can follow the text in each record,
+///   so it is removed here.
+/// - The crate slices records without bounds checks, so the offsets are
+///   checked and rewritten here. Records cut off by the end of the file are
+///   shortened.
+pub fn patch_mobi_records(bytes: &[u8]) -> Option<Vec<u8>> {
+    const LIST: usize = 78;
+    let num = usize::from(be_u16(bytes, 76)?);
+    let new_num = u16::try_from(num + 1).ok()?;
+
+    let mut offsets = Vec::with_capacity(num + 1);
     for i in 0..num {
-        let at = LIST + i * 8;
-        let offset = u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-        out.extend_from_slice(&(offset + 8).to_be_bytes());
-        out.extend_from_slice(&bytes[at + 4..at + 8]);
+        offsets.push((be_u32(bytes, LIST + i * 8)? as usize).min(bytes.len()));
     }
-    let dummy_offset = (bytes.len() + 8) as u32;
-    out.extend_from_slice(&dummy_offset.to_be_bytes());
-    out.extend_from_slice(&[0u8, 0, 0, 0]);
-    out.extend_from_slice(&bytes[data_start - 2..data_start]);
-    out.extend_from_slice(&bytes[data_start..]);
-    let fnb_at = fnb_at + 8;
-    out[fnb_at..fnb_at + 4].copy_from_slice(&new_fnb.to_be_bytes());
-    out.extend_from_slice(&[0u8, 0, 0, 0]);
-    out
+    offsets.push(bytes.len());
+    if offsets[0] < LIST + num * 8 {
+        return None;
+    }
+    // A descending pair of offsets has no slice, which rejects the file.
+    let records = offsets
+        .windows(2)
+        .map(|pair| bytes.get(pair[0]..pair[1]))
+        .collect::<Option<Vec<&[u8]>>>()?;
+
+    let mut header = records.first()?.to_vec();
+    let text_records = usize::from(be_u16(&header, 8)?);
+    let first_non_book = be_u32(&header, 80)? as usize;
+    let first_content = usize::from(be_u16(&header, 192)?);
+    let extra_flags = be_u16(&header, 242)?;
+    let mut text_end = first_non_book.min(num);
+    if text_records > 0 {
+        // Padding and index records can sit between the text and that index.
+        text_end = text_end.min(first_content.max(1) + text_records);
+    }
+    let text_end = text_end.max(first_content + 1);
+    let new_first_non_book = u32::try_from(text_end + 1).ok()?;
+    header
+        .get_mut(80..84)?
+        .copy_from_slice(&new_first_non_book.to_be_bytes());
+
+    let mut contents: Vec<&[u8]> = vec![&header];
+    for (i, record) in records.iter().enumerate().skip(1) {
+        if (first_content..text_end).contains(&i) {
+            contents.push(strip_trailing_entries(record, extra_flags));
+        } else {
+            contents.push(record);
+        }
+    }
+    contents.push(&[0u8; 4]);
+
+    let mut out = Vec::with_capacity(bytes.len() + 16);
+    out.extend_from_slice(&bytes[..76]);
+    out.extend_from_slice(&new_num.to_be_bytes());
+    let mut offset = LIST + contents.len() * 8 + 2;
+    for (i, content) in contents.iter().enumerate() {
+        out.extend_from_slice(&u32::try_from(offset).ok()?.to_be_bytes());
+        let id = if i < num {
+            be_u32(bytes, LIST + i * 8 + 4)?
+        } else {
+            0
+        };
+        out.extend_from_slice(&id.to_be_bytes());
+        offset += content.len();
+    }
+    // The crate shortens every record by the value of this padding.
+    out.extend_from_slice(&[0u8; 2]);
+    for content in contents {
+        out.extend_from_slice(content);
+    }
+    Some(out)
+}
+
+/// Remove the extra data that follows the text in a record. Each flag bit
+/// above the lowest stands for one entry that ends with its own size; the
+/// lowest stands for the rest of a character split across two records, which
+/// the next record repeats. An impossible size leaves what remains untouched.
+fn strip_trailing_entries(record: &[u8], flags: u16) -> &[u8] {
+    let mut rest = record;
+    for _ in 0..(flags >> 1).count_ones() {
+        let size = trailing_entry_size(rest);
+        match rest.len().checked_sub(size) {
+            Some(end) if size > 0 => rest = &rest[..end],
+            _ => return rest,
+        }
+    }
+    if flags & 1 != 0
+        && let Some(last) = rest.last()
+    {
+        let size = usize::from(last & 3) + 1;
+        if let Some(end) = rest.len().checked_sub(size) {
+            rest = &rest[..end];
+        }
+    }
+    rest
+}
+
+/// Entry sizes are stored in up to four bytes, seven bits each, with the high
+/// bit marking the first byte. The size includes these bytes.
+fn trailing_entry_size(record: &[u8]) -> usize {
+    let tail = &record[record.len().saturating_sub(4)..];
+    tail.iter().fold(0, |size, &byte| {
+        let size = if byte & 0x80 != 0 { 0 } else { size };
+        (size << 7) | usize::from(byte & 0x7F)
+    })
 }
 
 /// Record 0 of a MOBI file carries binary headers (and the book's name) before
@@ -570,20 +784,15 @@ fn strip_record_preamble(html: &str) -> &str {
 /// Classic MOBI marks section breaks with `<mbp:pagebreak/>`; each section
 /// becomes a chapter so the contents list and progress stay useful.
 fn split_mobi_chapters(html: &str) -> Vec<Chapter> {
+    let lower = html.to_ascii_lowercase();
     let mut chapters = Vec::new();
-    let mut rest = html;
-    loop {
-        let Some(pos) = find_tag_ci(rest, "mbp:pagebreak") else {
-            chapters.push(mobi_chapter(rest));
-            break;
-        };
-        let end = rest[pos..]
-            .find('>')
-            .map(|i| pos + i + 1)
-            .unwrap_or(rest.len());
-        chapters.push(mobi_chapter(&rest[..pos]));
-        rest = &rest[end..];
+    let mut start = 0;
+    while let Some(found) = lower[start..].find("<mbp:pagebreak") {
+        let pos = start + found;
+        chapters.push(mobi_chapter(&html[start..pos]));
+        start = html[pos..].find('>').map_or(html.len(), |i| pos + i + 1);
     }
+    chapters.push(mobi_chapter(&html[start..]));
     // Drop trailing sections with no visible text, but keep at least one.
     while chapters.len() > 1
         && chapters
@@ -617,8 +826,7 @@ fn first_heading(html: &str) -> Option<String> {
             continue;
         };
         let text = &html[start + gt + 1..start + gt + close];
-        let cleaned = strip_tags(text);
-        let cleaned = cleaned.trim().to_owned();
+        let cleaned = collapse_ws(&decode_entities(&strip_tags(text)));
         if !cleaned.is_empty() {
             return Some(cleaned);
         }
@@ -640,6 +848,23 @@ fn strip_tags(html: &str) -> String {
     collapse_ws(&out)
 }
 
+/// Decode character entities in text that has no tags left in it.
+fn decode_entities(text: &str) -> String {
+    fn push_text(node: &Handle, out: &mut String) {
+        if let NodeData::Text { contents } = &node.data {
+            out.push_str(&contents.borrow());
+        }
+        for child in node.children.borrow().iter() {
+            push_text(child, out);
+        }
+    }
+
+    let dom = html5ever::parse_document(RcDom::default(), Default::default()).one(text);
+    let mut out = String::with_capacity(text.len());
+    push_text(&dom.document, &mut out);
+    out
+}
+
 fn collapse_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_ws = false;
@@ -655,11 +880,6 @@ fn collapse_ws(s: &str) -> String {
         }
     }
     out.trim().to_owned()
-}
-
-fn find_tag_ci(hay: &str, tag: &str) -> Option<usize> {
-    let lower = hay.to_ascii_lowercase();
-    lower.find(&format!("<{tag}"))
 }
 
 /// Normalise a path reported by the `epub` crate, which uses backslashes in
@@ -765,5 +985,161 @@ mod tests {
         let chapters = split_mobi_chapters("<html><body><p>hello</p></body></html>");
         assert_eq!(chapters.len(), 1);
         assert!(chapters[0].html.contains("hello"));
+    }
+    #[test]
+    fn mobi_labels_decode_entities() {
+        let label = |text: &str| first_heading(&format!("<h1>{text}</h1>"));
+        assert_eq!(label("Tom &amp; Jerry").as_deref(), Some("Tom & Jerry"));
+        assert_eq!(
+            label("&lt;b&gt; <i>&quot;x&quot;</i>").as_deref(),
+            Some("<b> \"x\"")
+        );
+        assert_eq!(label("caf&#233; &#xE9;").as_deref(), Some("café é"));
+        assert_eq!(label("a&nbsp;&#10; b").as_deref(), Some("a b"));
+        // Decoded once only.
+        assert_eq!(label("&amp;lt;").as_deref(), Some("&lt;"));
+        assert_eq!(label("&nbsp;"), None);
+    }
+
+    #[test]
+    fn mobi_labels_survive_malformed_entities() {
+        let label = |text: &str| first_heading(&format!("<h1>{text}</h1>"));
+        assert_eq!(label("AT&T & Co").as_deref(), Some("AT&T & Co"));
+        assert_eq!(label("x &bogus; &").as_deref(), Some("x &bogus; &"));
+        assert_eq!(label("x &#; &#x;").as_deref(), Some("x &#; &#x;"));
+        for text in ["&#0;", "&#xD800;", "&#99999999999999999999;", "&#x110000;"] {
+            assert_eq!(label(text).as_deref(), Some("\u{FFFD}"), "{text}");
+        }
+    }
+
+    #[test]
+    fn trailing_entries_are_removed() {
+        assert_eq!(strip_trailing_entries(b"text", 0), b"text");
+        // One sized entry: two bytes of data and the size.
+        assert_eq!(strip_trailing_entries(b"textxx\x83", 0b10), b"text");
+        // Size spread over two bytes: 0x81 0x02 is 130.
+        let mut long = b"text".to_vec();
+        long.extend([b'x'; 128]);
+        long.extend([0x81, 0x02]);
+        assert_eq!(strip_trailing_entries(&long, 0b10), b"text");
+        // The split character comes before the sized entries.
+        assert_eq!(
+            strip_trailing_entries(b"text\xA9\x01x\x82\x81", 0b111),
+            b"text"
+        );
+    }
+
+    #[test]
+    fn impossible_trailing_entries_are_left_alone() {
+        assert_eq!(strip_trailing_entries(b"", 0xFFFF), b"");
+        assert_eq!(strip_trailing_entries(b"ab\x80", 0b10), b"ab\x80");
+        assert_eq!(strip_trailing_entries(b"ab\xFF", 0b10), b"ab\xFF");
+        assert_eq!(strip_trailing_entries(b"\x03", 0b1), b"\x03");
+    }
+    #[test]
+    fn mobi_split_handles_many_pagebreaks() {
+        const COUNT: usize = 50_000;
+        let html: String = (0..COUNT)
+            .map(|i| format!("<h1>Part {i}</h1>āé<MBP:PageBreak />"))
+            .collect();
+        let chapters = split_mobi_chapters(&html);
+        assert_eq!(chapters.len(), COUNT);
+        for (i, chapter) in chapters.iter().enumerate() {
+            assert_eq!(chapter.html, format!("<h1>Part {i}</h1>āé"));
+        }
+    }
+
+    #[test]
+    fn mobi_split_handles_an_unclosed_pagebreak() {
+        let chapters = split_mobi_chapters("one<mbp:pagebreak two");
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].html, "one");
+    }
+
+    #[test]
+    fn palmdoc_decodes_every_control_byte() {
+        for byte in (0x09..=0x7F).chain([0]) {
+            assert_eq!(decompress_palmdoc(&[byte]), [byte]);
+        }
+        for count in 0x01..=0x08u8 {
+            let literal = vec![0xFF; usize::from(count)];
+            let data = [&[count], literal.as_slice(), b"z"].concat();
+            assert_eq!(
+                decompress_palmdoc(&data),
+                [literal.as_slice(), b"z"].concat()
+            );
+        }
+        for byte in 0xC0..=0xFFu8 {
+            assert_eq!(decompress_palmdoc(&[byte]), [b' ', byte ^ 0x80]);
+        }
+        // Distance 4, every length from 3 to 10.
+        for extra in 0..8u8 {
+            let expected: Vec<u8> = b"abcd"
+                .iter()
+                .copied()
+                .cycle()
+                .take(7 + extra as usize)
+                .collect();
+            assert_eq!(
+                decompress_palmdoc(&[b"abcd", &[0x80, 0x20 | extra][..]].concat()),
+                expected
+            );
+        }
+        // The longest distance uses the low bits of the marker byte.
+        let mut data = b"xyz".to_vec();
+        data.extend([b'a'; 2044]);
+        data.extend([0xBF, 0xF8]);
+        assert!(decompress_palmdoc(&data).ends_with(b"axyz"));
+    }
+
+    #[test]
+    fn palmdoc_repeats_short_runs() {
+        assert_eq!(decompress_palmdoc(b"-\x80\x0F"), b"-----------");
+        assert_eq!(decompress_palmdoc(b"abc\x80\x18 tail"), b"abcabc tail");
+    }
+
+    #[test]
+    fn palmdoc_skips_impossible_back_references() {
+        // Distance zero, then one past the start of the text, then no text.
+        assert_eq!(decompress_palmdoc(b"ab\x80\x00c"), b"abc");
+        assert_eq!(decompress_palmdoc(b"ab\x80\x18c"), b"abc");
+        assert_eq!(decompress_palmdoc(b"\x80\x08c"), b"c");
+    }
+
+    #[test]
+    fn palmdoc_handles_input_cut_at_any_length() {
+        let data = b"ab\x03\xC4\x81z\xE1\x80\x18-\x80\x0F\x08tail";
+        let full = decompress_palmdoc(data);
+        for len in 0..=data.len() {
+            let part = decompress_palmdoc(&data[..len]);
+            assert!(full.starts_with(&part), "{len}");
+        }
+    }
+
+    #[test]
+    fn mobi_text_is_capped() {
+        let mut bomb = b"a".to_vec();
+        bomb.extend(b"\x80\x0F".repeat(MOBI_RECORD_CAP));
+        assert_eq!(decompress_palmdoc(&bomb).len(), MOBI_RECORD_CAP);
+
+        let join = |compressed, cap| {
+            let records = [b"abc".as_slice(), b"-\x80\x08"];
+            join_text_records(records.into_iter(), compressed, cap)
+        };
+        assert_eq!(join(true, 7).as_deref(), Some(b"abc----".as_slice()));
+        assert_eq!(join(true, 6), None);
+        assert_eq!(join(false, 6).as_deref(), Some(b"abc-\x80\x08".as_slice()));
+        assert_eq!(join(false, 5), None);
+    }
+
+    #[test]
+    fn windows_1252_covers_every_byte() {
+        let all: Vec<u8> = (0..=255).collect();
+        let text = decode_windows_1252(&all);
+        assert_eq!(text.chars().count(), 256);
+        assert!(text.starts_with("\0\u{1}"));
+        assert!(text.contains("\u{7F}€\u{81}‚"));
+        assert!(text.contains("žŸ\u{A0}¡"));
+        assert!(text.ends_with("þÿ"));
     }
 }
