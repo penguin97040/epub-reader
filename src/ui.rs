@@ -1799,9 +1799,10 @@ impl DrawView<'_> {
             Block::Paragraph {
                 inlines,
                 align,
-                first_indent,
+                first_indent_em,
             } => {
-                self.paragraph(inlines, *align, *first_indent, 1.0, false);
+                let first_indent = first_indent_em * self.app.state.font_size;
+                self.paragraph(inlines, *align, first_indent, 1.0, false);
                 self.ui.add_space(10.0);
             }
             Block::List {

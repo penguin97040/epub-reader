@@ -85,7 +85,8 @@ pub enum Block {
     Paragraph {
         inlines: Vec<Inline>,
         align: Align,
-        first_indent: f32,
+        /// First-line indent, in multiples of the font size.
+        first_indent_em: f32,
     },
     List {
         ordered: bool,
@@ -118,6 +119,7 @@ impl Block {
 
 /// Parse a chapter's XHTML into a block tree.
 pub fn parse_blocks(html: &str) -> Vec<Block> {
+    let html = expand_self_closing(html);
     let dom = parse_document(RcDom::default(), Default::default())
         .from_utf8()
         .read_from(&mut html.as_bytes())
@@ -126,6 +128,125 @@ pub fn parse_blocks(html: &str) -> Vec<Block> {
     let state = StyleState::default();
     walk_blocks(&dom.document, &state, &mut out);
     out
+}
+
+/// Rewrite XHTML's `<x/>` as `<x></x>`, because the HTML parser ignores the
+/// slash and would leave the element open. HTML void elements are left alone,
+/// as are comments, CDATA, processing instructions, doctypes, scripts and
+/// styles. One forward scan; anything unterminated is copied through as is.
+fn expand_self_closing(html: &str) -> String {
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len() + html.len() / 16);
+    let mut copied = 0;
+    let mut pos = 0;
+    while let Some(start) = find(bytes, pos, b"<") {
+        let rest = &bytes[start..];
+        let next = if rest.starts_with(b"<!--") {
+            // From the third byte, so that `<!-->` counts as a whole comment.
+            find_end(bytes, start + 2, b"-->")
+        } else if rest.starts_with(b"<![CDATA[") {
+            find_end(bytes, start, b"]]>")
+        } else if rest.starts_with(b"<?") {
+            find_end(bytes, start, b"?>")
+        } else if rest.starts_with(b"<!") {
+            doctype_end(bytes, start)
+        } else if rest.get(1).is_some_and(u8::is_ascii_alphabetic) {
+            let name_len = rest[1..]
+                .iter()
+                .position(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+                .unwrap_or(rest.len() - 1);
+            let name_end = start + 1 + name_len;
+            let name = &html[start + 1..name_end];
+            match tag_end(bytes, name_end) {
+                Some((end, true)) => {
+                    if !is_void(name) {
+                        out.push_str(&html[copied..end - 2]);
+                        out.push_str("></");
+                        out.push_str(name);
+                        out.push('>');
+                        copied = end;
+                    }
+                    Some(end)
+                }
+                Some((end, false)) if name.eq_ignore_ascii_case("script") => {
+                    find(bytes, end, b"</script")
+                }
+                Some((end, false)) if name.eq_ignore_ascii_case("style") => {
+                    find(bytes, end, b"</style")
+                }
+                Some((end, false)) => Some(end),
+                None => None,
+            }
+        } else {
+            Some(start + 1)
+        };
+        let Some(next) = next else { break };
+        pos = next;
+    }
+    out.push_str(&html[copied..]);
+    out
+}
+
+/// Position of the first `needle` at or after `from`, ignoring ASCII case.
+fn find(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    bytes
+        .get(from..)?
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+        .map(|i| from + i)
+}
+
+fn find_end(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    find(bytes, from, needle).map(|i| i + needle.len())
+}
+
+/// End of a `<!...>` declaration, including any `[...]` internal subset.
+fn doctype_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let stop = start
+        + bytes[start..]
+            .iter()
+            .position(|b| matches!(b, b'>' | b'['))?;
+    if bytes[stop] == b'>' {
+        return Some(stop + 1);
+    }
+    find_end(bytes, find(bytes, stop, b"]")?, b">")
+}
+
+/// Find the end of a tag, scanning from just after its name. Returns the
+/// position after `>` and whether the tag closed itself. As in HTML, quotes
+/// only count after `=`, and an unquoted value may end in a slash.
+fn tag_end(bytes: &[u8], from: usize) -> Option<(usize, bool)> {
+    let mut i = from;
+    loop {
+        match *bytes.get(i)? {
+            b'>' => return Some((i + 1, false)),
+            b'/' if bytes.get(i + 1) == Some(&b'>') => return Some((i + 2, true)),
+            b'=' => {
+                i += 1;
+                while bytes.get(i)?.is_ascii_whitespace() {
+                    i += 1;
+                }
+                let first = bytes[i];
+                if matches!(first, b'"' | b'\'') {
+                    i = find_end(bytes, i + 1, &[first])?;
+                } else {
+                    while !bytes.get(i)?.is_ascii_whitespace() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn is_void(tag: &str) -> bool {
+    [
+        "br", "hr", "img", "meta", "link", "input", "col", "area", "base", "embed", "source",
+        "track", "wbr",
+    ]
+    .iter()
+    .any(|void| tag.eq_ignore_ascii_case(void))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,13 +261,7 @@ fn walk_blocks(node: &Handle, state: &StyleState, out: &mut Vec<Block>) {
         NodeData::Element { name, attrs, .. } => {
             let tag = name.local.as_ref();
             let attrs = attrs.borrow();
-            if is_skipped(tag) {
-                return;
-            }
-            if style_attr(&attrs)
-                .iter()
-                .any(|(k, v)| k == "display" && v == "none" || k == "visibility" && v == "hidden")
-            {
+            if is_hidden(tag, &attrs) {
                 return;
             }
             let mut state = state.clone();
@@ -172,11 +287,10 @@ fn walk_blocks(node: &Handle, state: &StyleState, out: &mut Vec<Block>) {
                         walk_inlines(child, &state, &mut inlines);
                     }
                     clean_inlines(&mut inlines);
-                    let first_indent = indent_attr(&attrs);
                     out.push(Block::Paragraph {
                         inlines,
                         align: state.align.unwrap_or_default(),
-                        first_indent,
+                        first_indent_em: indent_attr(&attrs),
                     });
                 }
                 "ul" | "ol" => {
@@ -186,36 +300,25 @@ fn walk_blocks(node: &Handle, state: &StyleState, out: &mut Vec<Block>) {
                         .find(|a| a.name.local == local_name!("start"))
                         .and_then(|a| a.value.parse().ok())
                         .unwrap_or(1);
-                    let mut items = Vec::new();
-                    for child in node.children.borrow().iter() {
-                        let child_tag = element_tag(child);
-                        if child_tag.as_deref() == Some("li") {
+                    let mut items: Vec<Vec<Block>> = Vec::new();
+                    let is_item = |node: &Handle| element_tag(node).as_deref() == Some("li");
+                    let children = node.children.borrow();
+                    for group in children.chunk_by(|a, b| !is_item(a) && !is_item(b)) {
+                        if is_item(&group[0]) {
                             let mut item = Vec::new();
-                            let mut inlines = Vec::new();
-                            for grand in child.children.borrow().iter() {
-                                if is_block_level(element_tag(grand).as_deref()) {
-                                    if !inlines.is_empty() {
-                                        clean_inlines(&mut inlines);
-                                        item.push(Block::Paragraph {
-                                            inlines: std::mem::take(&mut inlines),
-                                            align: Align::Left,
-                                            first_indent: 0.0,
-                                        });
-                                    }
-                                    walk_blocks(grand, &state, &mut item);
-                                } else {
-                                    walk_inlines(grand, &state, &mut inlines);
-                                }
-                            }
-                            if !inlines.is_empty() {
-                                clean_inlines(&mut inlines);
-                                item.push(Block::Paragraph {
-                                    inlines,
-                                    align: Align::Left,
-                                    first_indent: 0.0,
-                                });
-                            }
+                            let inner = group[0].children.borrow();
+                            walk_container(&inner, &state, Align::Left, &mut item);
                             items.push(item);
+                        } else {
+                            // Not valid in a list, but common: keep it with the
+                            // item before it.
+                            let mut stray = Vec::new();
+                            walk_container(group, &state, Align::Left, &mut stray);
+                            match items.last_mut() {
+                                Some(item) => item.append(&mut stray),
+                                None if !stray.is_empty() => items.push(stray),
+                                None => {}
+                            }
                         }
                     }
                     out.push(Block::List {
@@ -226,9 +329,8 @@ fn walk_blocks(node: &Handle, state: &StyleState, out: &mut Vec<Block>) {
                 }
                 "blockquote" => {
                     let mut inner = Vec::new();
-                    for child in node.children.borrow().iter() {
-                        walk_blocks(child, &state, &mut inner);
-                    }
+                    let align = state.align.unwrap_or_default();
+                    walk_container(&node.children.borrow(), &state, align, &mut inner);
                     out.push(Block::Quote(inner));
                 }
                 "pre" => {
@@ -237,67 +339,22 @@ fn walk_blocks(node: &Handle, state: &StyleState, out: &mut Vec<Block>) {
                     out.push(Block::Pre(text));
                 }
                 "hr" => out.push(Block::Rule),
-                "img" => {
-                    let src = image_src(&attrs);
-                    if let Some(src) = src {
-                        let alt = attr(&attrs, "alt").unwrap_or_default();
-                        out.push(Block::Image { src, alt });
-                    }
-                }
-                "svg" => {
-                    if let Some(src) = find_svg_image(node) {
-                        out.push(Block::Image {
-                            src,
-                            alt: String::new(),
-                        });
-                    }
-                }
                 "table" => {
+                    for child in node.children.borrow().iter() {
+                        if element_tag(child).as_deref() == Some("caption") {
+                            walk_blocks(child, &state, out);
+                        }
+                    }
                     let mut rows = Vec::new();
                     collect_table_rows(node, &state, &mut rows);
                     if !rows.is_empty() {
                         out.push(Block::Table(rows));
                     }
                 }
-                "br" => {}
                 _ => {
-                    // Container or unknown element: try blocks first, fall back
-                    // to a paragraph when it only holds inline content.
-                    let mut inner = Vec::new();
-                    for child in node.children.borrow().iter() {
-                        walk_blocks(child, &state, &mut inner);
-                    }
-                    if inner.is_empty() {
-                        let mut inlines = Vec::new();
-                        for child in node.children.borrow().iter() {
-                            walk_inlines(child, &state, &mut inlines);
-                        }
-                        clean_inlines(&mut inlines);
-                        if !inlines.is_empty() {
-                            out.push(Block::Paragraph {
-                                inlines,
-                                align: state.align.unwrap_or_default(),
-                                first_indent: 0.0,
-                            });
-                        }
-                    } else {
-                        out.extend(inner);
-                    }
+                    let align = state.align.unwrap_or_default();
+                    walk_container(&node.children.borrow(), &state, align, out);
                 }
-            }
-        }
-        NodeData::Text { contents } => {
-            let text = contents.borrow().to_string();
-            if !text.trim().is_empty() {
-                out.push(Block::Paragraph {
-                    inlines: vec![Inline::Text {
-                        text,
-                        style: state.span,
-                        href: state.href.clone(),
-                    }],
-                    align: state.align.unwrap_or_default(),
-                    first_indent: 0.0,
-                });
             }
         }
         _ => {
@@ -305,6 +362,96 @@ fn walk_blocks(node: &Handle, state: &StyleState, out: &mut Vec<Block>) {
                 walk_blocks(child, state, out);
             }
         }
+    }
+}
+
+/// Convert the children of a block container: each run of inline content
+/// becomes one paragraph, and block-level children are handled as blocks.
+fn walk_container(children: &[Handle], state: &StyleState, align: Align, out: &mut Vec<Block>) {
+    let mut run = Vec::new();
+    walk_flow(children, state, align, &mut run, out);
+    flush_run(&mut run, align, out);
+}
+
+/// Gather inline content into `run`, looking through inline elements so that a
+/// block nested in one (`<a><div>`, `<font><p>`) still ends the run.
+fn walk_flow(
+    children: &[Handle],
+    state: &StyleState,
+    align: Align,
+    run: &mut Vec<Inline>,
+    out: &mut Vec<Block>,
+) {
+    for child in children {
+        match &child.data {
+            NodeData::Element { name, attrs, .. } => {
+                let tag = name.local.as_ref();
+                if is_block_level(tag) {
+                    flush_run(run, align, out);
+                    walk_blocks(child, state, out);
+                } else if matches!(tag, "br" | "img" | "svg") {
+                    walk_inlines(child, state, run);
+                } else if let Some(state) = inline_state(tag, &attrs.borrow(), state) {
+                    walk_flow(&child.children.borrow(), &state, align, run, out);
+                }
+            }
+            _ => walk_inlines(child, state, run),
+        }
+    }
+}
+
+/// Turn the gathered run into a paragraph. An image that is not surrounded by
+/// text becomes a block of its own, because only block images are drawn as
+/// pictures.
+fn flush_run(run: &mut Vec<Inline>, align: Align, out: &mut Vec<Block>) {
+    clean_inlines(run);
+    let is_text = |inline: Option<&Inline>| matches!(inline, Some(Inline::Text { .. }));
+    let standalone: Vec<bool> = (0..run.len())
+        .map(|i| {
+            matches!(run[i], Inline::Image { .. })
+                && !(i > 0 && is_text(run.get(i - 1)) && is_text(run.get(i + 1)))
+        })
+        .collect();
+    let mut line = Vec::new();
+    for (inline, standalone) in run.drain(..).zip(standalone) {
+        match inline {
+            Inline::Image { src, alt } if standalone => {
+                push_paragraph(&mut line, align, out);
+                out.push(Block::Image { src, alt });
+            }
+            inline => line.push(inline),
+        }
+    }
+    push_paragraph(&mut line, align, out);
+}
+
+/// Push `line` as a paragraph without its outer line breaks, unless it is blank.
+fn push_paragraph(line: &mut Vec<Inline>, align: Align, out: &mut Vec<Block>) {
+    while matches!(line.last(), Some(Inline::Break)) {
+        line.pop();
+    }
+    let breaks = line
+        .iter()
+        .take_while(|i| matches!(i, Inline::Break))
+        .count();
+    line.drain(..breaks);
+    if let Some(Inline::Text { text, .. }) = line.first_mut()
+        && text.starts_with(' ')
+    {
+        text.remove(0);
+    }
+    let blank = line.iter().all(|i| match i {
+        Inline::Text { text, .. } => text.trim().is_empty(),
+        Inline::Break => true,
+        Inline::Image { .. } => false,
+    });
+    let inlines = std::mem::take(line);
+    if !blank {
+        out.push(Block::Paragraph {
+            inlines,
+            align,
+            first_indent_em: 0.0,
+        });
     }
 }
 
@@ -323,18 +470,9 @@ fn walk_inlines(node: &Handle, state: &StyleState, out: &mut Vec<Inline>) {
         NodeData::Element { name, attrs, .. } => {
             let tag = name.local.as_ref();
             let attrs = attrs.borrow();
-            if is_skipped(tag) {
+            let Some(state) = inline_state(tag, &attrs, state) else {
                 return;
-            }
-            if style_attr(&attrs)
-                .iter()
-                .any(|(k, v)| k == "display" && v == "none" || k == "visibility" && v == "hidden")
-            {
-                return;
-            }
-            let mut state = state.clone();
-            apply_inline_tag(tag, &mut state);
-            apply_style_attr(&attrs, &mut state);
+            };
 
             match tag {
                 "br" => out.push(Inline::Break),
@@ -352,15 +490,6 @@ fn walk_inlines(node: &Handle, state: &StyleState, out: &mut Vec<Inline>) {
                         });
                     }
                 }
-                "a" => {
-                    if let Some(href) = attr(&attrs, "href") {
-                        let href = href.trim().to_owned();
-                        if !href.is_empty() && !href.starts_with('#') {
-                            state.href = Some(href);
-                        }
-                    }
-                    recurse_inlines(node, &state, out);
-                }
                 _ => recurse_inlines(node, &state, out),
             }
         }
@@ -372,6 +501,29 @@ fn recurse_inlines(node: &Handle, state: &StyleState, out: &mut Vec<Inline>) {
     for child in node.children.borrow().iter() {
         walk_inlines(child, state, out);
     }
+}
+
+/// The style inside an inline element, or `None` if its content is not shown.
+fn inline_state(
+    tag: &str,
+    attrs: &[markup5ever::Attribute],
+    state: &StyleState,
+) -> Option<StyleState> {
+    if is_hidden(tag, attrs) {
+        return None;
+    }
+    let mut state = state.clone();
+    apply_inline_tag(tag, &mut state);
+    apply_style_attr(attrs, &mut state);
+    if tag == "a"
+        && let Some(href) = attr(attrs, "href")
+    {
+        let href = href.trim();
+        if !href.is_empty() && !href.starts_with('#') {
+            state.href = Some(href.to_owned());
+        }
+    }
+    Some(state)
 }
 
 fn apply_inline_tag(tag: &str, state: &mut StyleState) {
@@ -466,12 +618,21 @@ fn indent_attr(attrs: &[markup5ever::Attribute]) -> f32 {
     style_attr(attrs)
         .iter()
         .find(|(k, _)| k == "text-indent")
-        .and_then(|(_, v)| {
-            let trimmed = v.trim_end_matches("px").trim_end_matches("em").trim();
-            trimmed.parse::<f32>().ok()
-        })
+        .and_then(|(_, v)| parse_indent_em(v))
         .unwrap_or(0.0)
-        .clamp(-64.0, 64.0)
+}
+
+/// Convert a CSS length to em. Percentages and unknown units are ignored.
+fn parse_indent_em(value: &str) -> Option<f32> {
+    let (number, per_em) = if let Some(number) = value.strip_suffix("em") {
+        (number, 1.0)
+    } else if let Some(number) = value.strip_suffix("px") {
+        (number, 16.0)
+    } else {
+        (value.strip_suffix("pt")?, 12.0)
+    };
+    let em = number.trim().parse::<f32>().ok()? / per_em;
+    em.is_finite().then(|| em.clamp(0.0, 4.0))
 }
 
 fn style_attr(attrs: &[markup5ever::Attribute]) -> Vec<(String, String)> {
@@ -537,30 +698,7 @@ fn collect_table_rows(node: &Handle, state: &StyleState, rows: &mut Vec<Vec<Vec<
                     let tag = element_tag(cell).unwrap_or_default();
                     if tag == "td" || tag == "th" {
                         let mut blocks = Vec::new();
-                        let mut inlines = Vec::new();
-                        for grand in cell.children.borrow().iter() {
-                            if is_block_level(element_tag(grand).as_deref()) {
-                                if !inlines.is_empty() {
-                                    clean_inlines(&mut inlines);
-                                    blocks.push(Block::Paragraph {
-                                        inlines: std::mem::take(&mut inlines),
-                                        align: Align::Left,
-                                        first_indent: 0.0,
-                                    });
-                                }
-                                walk_blocks(grand, state, &mut blocks);
-                            } else {
-                                walk_inlines(grand, state, &mut inlines);
-                            }
-                        }
-                        if !inlines.is_empty() {
-                            clean_inlines(&mut inlines);
-                            blocks.push(Block::Paragraph {
-                                inlines,
-                                align: Align::Left,
-                                first_indent: 0.0,
-                            });
-                        }
+                        walk_container(&cell.children.borrow(), state, Align::Left, &mut blocks);
                         cells.push(blocks);
                     }
                 }
@@ -600,6 +738,13 @@ fn element_tag(node: &Handle) -> Option<String> {
     }
 }
 
+fn is_hidden(tag: &str, attrs: &[markup5ever::Attribute]) -> bool {
+    is_skipped(tag)
+        || style_attr(attrs)
+            .iter()
+            .any(|(k, v)| k == "display" && v == "none" || k == "visibility" && v == "hidden")
+}
+
 fn is_skipped(tag: &str) -> bool {
     matches!(
         tag,
@@ -607,38 +752,51 @@ fn is_skipped(tag: &str) -> bool {
     )
 }
 
-fn is_block_level(tag: Option<&str>) -> bool {
+fn is_block_level(tag: &str) -> bool {
     matches!(
         tag,
-        Some(
-            "p" | "div"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "h4"
-                | "h5"
-                | "h6"
-                | "ul"
-                | "ol"
-                | "li"
-                | "blockquote"
-                | "pre"
-                | "hr"
-                | "table"
-                | "section"
-                | "article"
-                | "figure"
-                | "figcaption"
-                | "header"
-                | "footer"
-                | "nav"
-                | "aside"
-                | "main"
-        )
+        "html"
+            | "body"
+            | "p"
+            | "div"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "blockquote"
+            | "pre"
+            | "hr"
+            | "table"
+            | "section"
+            | "article"
+            | "figure"
+            | "figcaption"
+            | "header"
+            | "footer"
+            | "nav"
+            | "aside"
+            | "main"
+            | "address"
+            | "center"
+            | "details"
+            | "summary"
+            | "fieldset"
+            | "form"
+            | "hgroup"
+            | "mbp:pagebreak"
     )
 }
 
-/// Collapse whitespace across inline fragments and trim the ends.
+/// Collapse whitespace across inline fragments and trim the ends and the start
+/// of each line. Only ASCII whitespace collapses; non-breaking spaces stay.
 fn clean_inlines(inlines: &mut Vec<Inline>) {
     let mut cleaned: Vec<Inline> = Vec::with_capacity(inlines.len());
     let mut pending_space = false;
@@ -648,10 +806,12 @@ fn clean_inlines(inlines: &mut Vec<Inline>) {
                 let mut collapsed = String::with_capacity(text.len());
                 let mut ws = pending_space;
                 for ch in text.chars() {
-                    if ch.is_whitespace() {
+                    if ch.is_ascii_whitespace() {
                         ws = true;
                     } else {
-                        if ws && (!collapsed.is_empty() || !cleaned.is_empty()) {
+                        let line_start = collapsed.is_empty()
+                            && matches!(cleaned.last(), None | Some(Inline::Break));
+                        if ws && !line_start {
                             collapsed.push(' ');
                         }
                         ws = false;
@@ -677,13 +837,6 @@ fn clean_inlines(inlines: &mut Vec<Inline>) {
             }
         }
     }
-    if let Some(Inline::Text { text, .. }) = cleaned.first_mut() {
-        *text = text.trim_start().to_owned();
-    }
-    if let Some(Inline::Text { text, .. }) = cleaned.last_mut() {
-        *text = text.trim_end().to_owned();
-    }
-    cleaned.retain(|i| !matches!(i, Inline::Text { text, .. } if text.is_empty()));
     *inlines = cleaned;
 }
 
@@ -803,5 +956,275 @@ mod tests {
             parse_blocks("<script>evil()</script><p style=\"display:none\">hidden</p><p>shown</p>");
         assert_eq!(blocks.len(), 1);
         assert_eq!(first_paragraph(&blocks), "shown");
+    }
+
+    /// The text of a paragraph or heading, with breaks as `|` and images as `*`.
+    fn text_of(block: &Block) -> String {
+        let (Block::Paragraph { inlines, .. } | Block::Heading { inlines, .. }) = block else {
+            panic!("expected text, got {block:?}");
+        };
+        inlines
+            .iter()
+            .map(|i| match i {
+                Inline::Text { text, .. } => text.as_str(),
+                Inline::Break => "|",
+                Inline::Image { .. } => "*",
+            })
+            .collect()
+    }
+
+    fn texts(blocks: &[Block]) -> Vec<String> {
+        blocks.iter().map(text_of).collect()
+    }
+
+    fn list_items(block: &Block) -> &[Vec<Block>] {
+        let Block::List { items, .. } = block else {
+            panic!("expected list, got {block:?}");
+        };
+        items
+    }
+
+    fn indent_of(style: &str) -> f32 {
+        let blocks = parse_blocks(&format!("<p style=\"text-indent:{style}\">x</p>"));
+        let Block::Paragraph {
+            first_indent_em, ..
+        } = &blocks[0]
+        else {
+            panic!("expected paragraph");
+        };
+        *first_indent_em
+    }
+
+    #[test]
+    fn self_closed_head_elements_do_not_swallow_the_chapter() {
+        for head in ["<title/>", "<script src=\"kobo.js\"/>", "<style />"] {
+            let blocks = parse_blocks(&format!(
+                "<?xml version=\"1.0\"?><html><head>{head}</head><body><p>shown</p></body></html>"
+            ));
+            assert_eq!(texts(&blocks), ["shown"], "{head}");
+        }
+    }
+
+    #[test]
+    fn self_closed_inline_elements_do_not_leak() {
+        let blocks = parse_blocks("<p><i/>plain <a href=\"x.xhtml\"/>text</p>");
+        let Block::Paragraph { inlines, .. } = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(text_of(&blocks[0]), "plain text");
+        for inline in inlines {
+            assert!(
+                matches!(inline, Inline::Text { style, href: None, .. } if !style.italic),
+                "{inline:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn expands_only_self_closed_non_void_elements() {
+        for (input, expected) in [
+            ("<a id=\"x\"/>", "<a id=\"x\"></a>"),
+            ("<a title=\"1 > 0 />\" />é", "<a title=\"1 > 0 />\" ></a>é"),
+            ("<a title = 'it \"/>'/>", "<a title = 'it \"/>'></a>"),
+            ("<é/><xé/>", "<é/><xé></xé>"),
+            ("<p title=\"é\"><I/></p>", "<p title=\"é\"><I></I></p>"),
+        ] {
+            assert_eq!(expand_self_closing(input), expected);
+        }
+        for unchanged in [
+            "<br/><HR /><img src=\"a\"/><wbr/>",
+            "<!-- <i/> --><!--><b></b>",
+            "<![CDATA[ > <i/> ]]>",
+            "<?pi > <i/> ?>",
+            "<!DOCTYPE html [ <!ENTITY a \"<i/>\"> ]>",
+            "<script>if (a<b && c == \"<i/>\") {}</script>",
+            "<a href=http://example.com/>link</a>",
+        ] {
+            assert_eq!(expand_self_closing(unchanged), unchanged);
+            let followed = format!("{unchanged}<i/>");
+            assert_eq!(
+                expand_self_closing(&followed),
+                format!("{unchanged}<i></i>")
+            );
+        }
+    }
+
+    #[test]
+    fn self_closing_scan_survives_truncated_input() {
+        for input in [
+            "<",
+            "a <",
+            "< /",
+            "</",
+            "<!",
+            "<!-",
+            "<!--",
+            "<!-- <i/>",
+            "<![CDATA[",
+            "<?",
+            "<!D [",
+            "<!D ]",
+            "<a",
+            "<a/",
+            "<a ",
+            "<a b",
+            "<a b=",
+            "<a b= ",
+            "<a b=\"",
+            "<a b='é/>",
+            "<a b=é",
+            "<é",
+            "<script>",
+            "<script",
+            "<style>é",
+        ] {
+            assert_eq!(expand_self_closing(input), input);
+            let _ = parse_blocks(input);
+        }
+        // Every prefix of a document must be safe, wherever it is cut.
+        let doc = "<!DOCTYPE x [é]><?x é?><!--é--><a é='é/>' b=é/><é/><i é/><script>é</script>é";
+        for (end, _) in doc.char_indices() {
+            let _ = expand_self_closing(&doc[..end]);
+        }
+    }
+
+    #[test]
+    fn self_closing_scan_is_linear() {
+        // Quadratic work on inputs of this size would take minutes.
+        for unit in [
+            "<",
+            "<a ",
+            "<a b=\"",
+            "<!--",
+            "<?a>",
+            "<!D [",
+            "<![CDATA[",
+            "<script>",
+            "<i/>",
+        ] {
+            let _ = expand_self_closing(&unit.repeat(500_000));
+        }
+    }
+
+    #[test]
+    fn container_text_stays_one_styled_paragraph() {
+        for tag in ["div", "section", "figcaption", "dd", "aside", "unknown"] {
+            let blocks = parse_blocks(&format!(
+                "<{tag}>Hello <i>big</i>\n world, <a href=\"c0.xhtml\">link</a><br/>\n end</{tag}>"
+            ));
+            assert_eq!(texts(&blocks), ["Hello big world, link|end"], "{tag}");
+            let Block::Paragraph { inlines, .. } = &blocks[0] else {
+                panic!("expected paragraph");
+            };
+            assert!(matches!(&inlines[1], Inline::Text { style, .. } if style.italic));
+            assert!(inlines.iter().any(|i| matches!(
+                i,
+                Inline::Text { text, href: Some(h), .. } if text == " link" && h == "c0.xhtml"
+            )));
+        }
+    }
+
+    #[test]
+    fn blocks_split_runs_of_container_text() {
+        let blocks = parse_blocks("<div>\n one <b>two</b>\n<p>three</p> \n <br/> four </div>");
+        assert_eq!(texts(&blocks), ["one two", "three", "four"]);
+        assert!(parse_blocks("<div> \n <span> </span><br/></div>").is_empty());
+
+        let blocks = parse_blocks("<blockquote>a <i>b</i><p>c</p>d</blockquote>");
+        let Block::Quote(inner) = &blocks[0] else {
+            panic!("expected quote");
+        };
+        assert_eq!(texts(inner), ["a b", "c", "d"]);
+
+        let blocks = parse_blocks("<dl><dt>term</dt><dd>meaning</dd></dl>");
+        assert_eq!(texts(&blocks), ["term", "meaning"]);
+    }
+
+    #[test]
+    fn blocks_inside_inline_elements_stay_separate() {
+        let blocks = parse_blocks("<div>x<a href=\"c.xhtml\"><div>a</div><div>b</div></a></div>");
+        assert_eq!(texts(&blocks), ["x", "a", "b"]);
+        let Block::Paragraph { inlines, .. } = &blocks[1] else {
+            panic!("expected paragraph");
+        };
+        assert!(matches!(&inlines[0], Inline::Text { href: Some(h), .. } if h == "c.xhtml"));
+    }
+
+    #[test]
+    fn container_images_are_still_drawn_as_blocks() {
+        let blocks = parse_blocks("<div><span><img src=\"cover.png\"/></span></div>");
+        assert!(matches!(&blocks[..], [Block::Image { src, .. }] if src == "cover.png"));
+        let blocks = parse_blocks("<div><svg><image xlink:href=\"cover.png\"/></svg></div>");
+        assert!(matches!(&blocks[..], [Block::Image { src, .. }] if src == "cover.png"));
+
+        let blocks = parse_blocks("<div>above<br/><img src=\"a.png\"/> Caption</div>");
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(text_of(&blocks[0]), "above");
+        assert!(matches!(&blocks[1], Block::Image { .. }));
+        assert_eq!(text_of(&blocks[2]), "Caption");
+
+        let blocks = parse_blocks("<div>mid <img src=\"a.png\"/> sentence</div>");
+        assert_eq!(texts(&blocks), ["mid* sentence"]);
+    }
+
+    #[test]
+    fn stray_list_content_joins_the_previous_item() {
+        let blocks =
+            parse_blocks("<ul><li>a</li><ul><li>b</li></ul>stray <i>text</i><li>c</li></ul>");
+        let items = list_items(&blocks[0]);
+        assert_eq!(items.len(), 2);
+        assert_eq!(text_of(&items[0][0]), "a");
+        assert_eq!(text_of(&list_items(&items[0][1])[0][0]), "b");
+        assert_eq!(text_of(&items[0][2]), "stray text");
+        assert_eq!(texts(&items[1]), ["c"]);
+
+        let blocks = parse_blocks("<ol>\n<p>first</p>\n<li>a</li>\n</ol>");
+        let items = list_items(&blocks[0]);
+        assert_eq!(items.len(), 2);
+        assert_eq!(texts(&items[0]), ["first"]);
+    }
+
+    #[test]
+    fn table_captions_come_before_the_table() {
+        let blocks = parse_blocks(
+            "<table><caption>Table <b>1</b></caption><tr><td>a <i>b</i></td></tr></table>",
+        );
+        assert_eq!(text_of(&blocks[0]), "Table 1");
+        let Block::Table(rows) = &blocks[1] else {
+            panic!("expected table");
+        };
+        assert_eq!(texts(&rows[0][0]), ["a b"]);
+    }
+
+    #[test]
+    fn lines_after_a_break_have_no_leading_space() {
+        let blocks = parse_blocks("<p>one<br/>\n  two<br/>\n <i> three</i></p>");
+        assert_eq!(text_of(&blocks[0]), "one|two|three");
+    }
+
+    #[test]
+    fn keeps_non_breaking_spaces() {
+        let blocks = parse_blocks("<p>&nbsp;&nbsp;a&nbsp; \t\u{2003}b&nbsp;</p>");
+        assert_eq!(text_of(&blocks[0]), "\u{a0}\u{a0}a\u{a0} \u{2003}b\u{a0}");
+    }
+
+    #[test]
+    fn text_indent_is_measured_in_em() {
+        for (style, expected) in [
+            ("1.5em", 1.5),
+            ("24px", 1.5),
+            ("18 pt", 1.5),
+            ("1e30em", 4.0),
+            ("-2em", 0.0),
+            ("0", 0.0),
+            ("5%", 0.0),
+            ("3vw", 0.0),
+            ("nanem", 0.0),
+            ("infpx", 0.0),
+            ("1e99em", 0.0),
+            ("em", 0.0),
+        ] {
+            assert_eq!(indent_of(style), expected, "{style}");
+        }
     }
 }
