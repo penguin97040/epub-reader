@@ -24,8 +24,8 @@ Reads **EPUB**, **KEPUB** (Kobo EPUB) and **MOBI**.
 - Integrated title bar with window controls (native traffic lights on macOS)
 - Compact contents sidebar with cover and chapter jumps
 - Reading progress saved locally per book
-- Settings for UI scale, text size, line spacing and column width
-- Dark-only styling, with the NZ mark and font licences in Settings
+- Settings for typeface (Geist Sans or Geist Serif), UI scale, text size, line spacing and column width
+- Dark-only styling, with the NZ mark and font licence in Settings
 - No console window on Windows
 
 ## Getting a build

@@ -14,7 +14,7 @@ use egui::{
 
 use crate::book::{Book, TocNode};
 use crate::render::{Align as HtmlAlign, Block, Inline, parse_blocks};
-use crate::state::{Position, State};
+use crate::state::{Position, State, Typeface};
 use crate::theme;
 
 const WINDOW_ICON: &[u8] = include_bytes!("../assets/icon-256.png");
@@ -736,6 +736,13 @@ impl ReaderApp {
                 ui.set_min_width(width);
                 ui.set_max_width(width);
 
+                setting_row(ui, "Typeface", |ui| {
+                    if let Some(typeface) = typeface_choice(ui, self.state.typeface) {
+                        self.state.typeface = typeface;
+                        self.state.save();
+                    }
+                });
+
                 setting_row(ui, "Font size", |ui| {
                     let (minus, plus) = stepper(
                         ui,
@@ -1011,36 +1018,20 @@ impl ReaderApp {
                                 .color(theme::TEXT),
                         );
                         ui.add_space(8.0);
-                        for (name, licence) in [
-                            (
-                                "Chakra Petch",
-                                include_str!("../brand/licences/OFL-ChakraPetch.txt"),
-                            ),
-                            (
-                                "Share Tech Mono",
-                                include_str!("../brand/licences/OFL-ShareTechMono.txt"),
-                            ),
-                            (
-                                "Libre Barcode 39 Text",
-                                include_str!("../brand/licences/OFL-LibreBarcode.txt"),
-                            ),
-                        ] {
-                            ui.label(
-                                RichText::new(name)
-                                    .font(theme::body_font(theme::BODY_SIZE))
-                                    .color(theme::TEXT),
-                            );
-                            ui.label(
-                                RichText::new(licence.trim())
-                                    .font(FontId::new(
-                                        11.0,
-                                        FontFamily::Name(theme::FONT_MONO.into()),
-                                    ))
-                                    .color(theme::MUTED),
-                            );
-                            ui.add_space(12.0);
-                        }
-                        ui.add_space(48.0);
+                        ui.label(
+                            RichText::new("Geist Sans, Mono and Serif")
+                                .font(theme::body_font(theme::BODY_SIZE))
+                                .color(theme::TEXT),
+                        );
+                        ui.label(
+                            RichText::new(include_str!("../assets/fonts/OFL-Geist.txt").trim())
+                                .font(FontId::new(
+                                    11.0,
+                                    FontFamily::Name(theme::FONT_MONO.into()),
+                                ))
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(60.0);
                     });
                 });
             });
@@ -1614,6 +1605,41 @@ fn step_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     }
 }
 
+/// Sans and Serif side by side, as wide as a stepper. Returns a new choice.
+fn typeface_choice(ui: &mut Ui, current: Typeface) -> Option<Typeface> {
+    let mut chosen = None;
+    for (typeface, label) in [(Typeface::Sans, "Sans"), (Typeface::Serif, "Serif")] {
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(47.0, 24.0), Sense::click());
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, theme::LINE);
+        }
+        let (text, border) = if typeface == current {
+            (theme::TEXT, theme::TEXT)
+        } else {
+            (theme::MUTED, theme::LINE)
+        };
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            theme::button_font(),
+            text,
+        );
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.clicked() && typeface != current {
+            chosen = Some(typeface);
+        }
+    }
+    chosen
+}
+
 fn link_button(ui: &mut Ui, label: &str) -> Response {
     let galley =
         ui.painter()
@@ -1680,16 +1706,45 @@ fn nz_mark(ui: &mut Ui) {
     );
 }
 
-/// Hero barcode in Libre Barcode 39 Text, beak on black.
+/// Hero barcode in Code 39, beak on black, with its text underneath.
 fn barcode(ui: &mut Ui, text: &str, size: f32) {
-    ui.label(
-        RichText::new(text)
-            .font(FontId::new(
-                size,
-                FontFamily::Name(theme::FONT_BARCODE.into()),
-            ))
-            .color(theme::BEAK),
-    );
+    use egui::emath::GuiRounding as _;
+
+    // Nine elements, three of them wide, and a narrow gap.
+    const CHAR_MODULES: f32 = 16.0;
+    let encoded = theme::code39(text);
+    let modules = (encoded.len() as f32 * CHAR_MODULES - 1.0).max(1.0);
+    let module = (size * 0.03).min(ui.available_width() / modules);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(modules * module, size), Sense::hover());
+
+    let pixels_per_point = ui.pixels_per_point();
+    let snap = |value: f32| value.round_to_pixels(pixels_per_point);
+    let bars = Rangef::new(snap(rect.top()), snap(rect.top() + size * 0.59));
+    let font = FontId::new(module * 11.0, FontFamily::Name(theme::FONT_MONO.into()));
+    for (i, (c, widths)) in encoded.iter().enumerate() {
+        let left = rect.left() + i as f32 * CHAR_MODULES * module;
+        let mut x = left;
+        for (element, width) in widths.iter().enumerate() {
+            let end = x + width * module;
+            if element % 2 == 0 {
+                ui.painter().rect_filled(
+                    Rect::from_x_y_ranges(snap(x)..=snap(end), bars),
+                    CornerRadius::ZERO,
+                    theme::BEAK,
+                );
+            }
+            x = end;
+        }
+        if *c != '*' {
+            ui.painter().text(
+                Pos2::new((left + x) / 2.0, rect.top() + size * 0.8),
+                Align2::CENTER_CENTER,
+                c,
+                font.clone(),
+                theme::BEAK,
+            );
+        }
+    }
 }
 
 /// Square, flat button per style guide §5.6.
@@ -1994,10 +2049,8 @@ impl DrawView<'_> {
                     }
                     let family = if style.code {
                         FontFamily::Name(theme::FONT_MONO.into())
-                    } else if heading {
-                        FontFamily::Name(theme::FONT_DISPLAY.into())
                     } else {
-                        FontFamily::Name(theme::FONT_BODY.into())
+                        theme::reading_family(self.app.state.typeface, heading, style.bold)
                     };
                     let underline = if href.is_some() {
                         Stroke::new(1.0, theme::MUTED)
@@ -2038,7 +2091,7 @@ impl DrawView<'_> {
                         byte_range: egui::text::ByteIndex(start)
                             ..egui::text::ByteIndex(job.text.len()),
                         format: egui::text::TextFormat {
-                            font_id: theme::body_font(font_size),
+                            font_id: theme::reading_font(self.app.state.typeface, font_size),
                             color: theme::TEXT,
                             line_height: Some(font_size * line_height),
                             ..Default::default()
@@ -2053,7 +2106,7 @@ impl DrawView<'_> {
                         byte_range: egui::text::ByteIndex(start)
                             ..egui::text::ByteIndex(job.text.len()),
                         format: egui::text::TextFormat {
-                            font_id: theme::body_font(font_size),
+                            font_id: theme::reading_font(self.app.state.typeface, font_size),
                             color: theme::MUTED,
                             italics: true,
                             line_height: Some(font_size * line_height),
