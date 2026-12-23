@@ -1,0 +1,8 @@
+# Link the C runtime statically on MSVC builds. The executable then needs no
+# Visual C++ runtime DLL, which would otherwise have to be installed, or could
+# be loaded from the executable's own folder.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

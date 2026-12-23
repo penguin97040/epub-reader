@@ -1,5 +1,6 @@
-//! Embed the app icon into the Windows executable. Other platforms set the
-//! window icon at runtime from `assets/icon-256.png`.
+//! Embed the app icon into the Windows executable (other platforms set the
+//! window icon at runtime from `assets/icon-256.png`) and, for MSVC builds,
+//! restrict where its DLLs are loaded from.
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
@@ -8,10 +9,17 @@ fn main() {
         return;
     }
 
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_env == "msvc" {
+        // Load statically imported DLLs from System32 only, so that a DLL placed
+        // beside the portable executable is not loaded in their place
+        // (0x800 is LOAD_LIBRARY_SEARCH_SYSTEM32).
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
+
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/icon.ico");
 
-    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_env == "gnu" {
         let from_env = std::env::var("WINDRES").ok();
         let path = from_env.as_deref().or_else(|| {

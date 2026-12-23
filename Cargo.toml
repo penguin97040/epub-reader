@@ -6,15 +6,19 @@ edition = "2024"
 [dependencies]
 base64 = "0.22"
 directories = "6"
-eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "glow", "links", "system_fonts", "wayland", "x11"] }
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "glow", "system_fonts", "wayland", "x11"] }
 egui = "0.37"
 epub = "2.1.6"
 html5ever = "0.39"
-image = "0.25"
+# Only the formats books commonly use: every extra decoder is more code that
+# an untrusted file can reach.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 markup5ever = "0.39"
 markup5ever_rcdom = "0.39"
 mobi = "0.8"
-open = "5"
+# Open links through the Windows shell API. The default starts a helper
+# program by bare name, which could be picked up from the app's own folder.
+open = { version = "5", features = ["shellexecute-on-windows"] }
 percent-encoding = "2"
 rfd = "0.17.2"
 serde = { version = "1", features = ["derive"] }
