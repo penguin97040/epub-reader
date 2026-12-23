@@ -248,3 +248,284 @@ fn rejects_garbage() {
     std::fs::write(&path, b"this is not a book at all").unwrap();
     assert!(epub_reader::book::open(&path).is_err());
 }
+
+/// Write an EPUB with its package file in `OEBPS/`. `manifest` and `spine` are
+/// the inner XML of those elements; `files` are paths relative to `OEBPS/`.
+fn write_custom_epub(
+    path: &Path,
+    version: &str,
+    title: &str,
+    manifest: &str,
+    spine: &str,
+    files: &[(&str, &[u8])],
+) {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("mimetype", options).unwrap();
+    zip.write_all(b"application/epub+zip").unwrap();
+    zip.start_file("META-INF/container.xml", options).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+    )
+    .unwrap();
+    zip.start_file("OEBPS/content.opf", options).unwrap();
+    let opf = format!(
+        r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="{version}" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>{title}</dc:title>
+    <dc:identifier id="uid">fixture</dc:identifier>
+  </metadata>
+  <manifest>{manifest}</manifest>
+  <spine toc="ncx">{spine}</spine>
+</package>"#
+    );
+    zip.write_all(opf.as_bytes()).unwrap();
+    for (name, bytes) in files {
+        zip.start_file(format!("OEBPS/{name}"), options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    let cursor = zip.finish().unwrap();
+    std::fs::write(path, cursor.into_inner()).unwrap();
+}
+
+/// Manifest and spine entries for XHTML chapters with ids `c0`, `c1` and so on.
+fn chapter_items(hrefs: &[&str]) -> (String, String) {
+    let mut manifest = String::new();
+    let mut spine = String::new();
+    for (i, href) in hrefs.iter().enumerate() {
+        manifest.push_str(&format!(
+            r#"<item id="c{i}" href="{href}" media-type="application/xhtml+xml"/>"#
+        ));
+        spine.push_str(&format!(r#"<itemref idref="c{i}"/>"#));
+    }
+    (manifest, spine)
+}
+
+fn nav_point(order: usize, label: &str, src: &str, children: &str) -> String {
+    format!(
+        r#"<navPoint id="n{order}" playOrder="{order}"><navLabel><text>{label}</text></navLabel><content src="{src}"/>{children}</navPoint>"#
+    )
+}
+
+/// Open an EPUB 2 whose contents come from an NCX holding `nav_points`.
+fn open_with_ncx(
+    hrefs: &[&str],
+    files: &[(&str, &[u8])],
+    nav_points: &str,
+) -> epub_reader::book::Book {
+    let (mut manifest, spine) = chapter_items(hrefs);
+    manifest.push_str(r#"<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>"#);
+    let ncx = format!(
+        r#"<?xml version="1.0"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><navMap>{nav_points}</navMap></ncx>"#
+    );
+    let mut files = files.to_vec();
+    files.push(("toc.ncx", ncx.as_bytes()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_custom_epub(&path, "2.0", "T", &manifest, &spine, &files);
+    epub_reader::book::open(&path).expect("book opens")
+}
+
+/// Open an EPUB 3 whose only contents are the navigation document `nav`.
+fn open_with_nav(hrefs: &[&str], nav: &str) -> epub_reader::book::Book {
+    let (mut manifest, spine) = chapter_items(hrefs);
+    manifest.push_str(
+        r#"<item id="nav" href="nav/nav.xhtml" properties="nav" media-type="application/xhtml+xml"/>"#,
+    );
+    let mut files: Vec<(&str, &[u8])> = hrefs.iter().map(|h| (*h, PAGE)).collect();
+    files.push(("nav/nav.xhtml", nav.as_bytes()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_custom_epub(&path, "3.0", "T", &manifest, &spine, &files);
+    epub_reader::book::open(&path).expect("book opens")
+}
+
+const PAGE: &[u8] = b"<html><body><p>Text</p></body></html>";
+
+/// Contents as `(depth, label, chapter)` rows, in reading order.
+fn rows(nodes: &[epub_reader::book::TocNode]) -> Vec<(usize, &str, usize)> {
+    let mut out = Vec::new();
+    for node in nodes {
+        out.push((0, node.label.as_str(), node.chapter));
+        out.extend(
+            rows(&node.children)
+                .into_iter()
+                .map(|(depth, label, chapter)| (depth + 1, label, chapter)),
+        );
+    }
+    out
+}
+
+#[test]
+fn contents_resolve_for_chapters_beside_the_package_file() {
+    let book = open_with_ncx(
+        &["ch1.xhtml", "ch2.xhtml"],
+        &[("ch1.xhtml", PAGE), ("ch2.xhtml", PAGE)],
+        &(nav_point(1, "One", "ch1.xhtml", "") + &nav_point(2, "Two", "ch2.xhtml#top", "")),
+    );
+    assert_eq!(rows(&book.toc), [(0, "One", 0), (0, "Two", 1)]);
+}
+
+#[test]
+fn contents_tell_apart_files_with_the_same_name() {
+    let book = open_with_ncx(
+        &["p1/ch1.xhtml", "p2/ch1.xhtml"],
+        &[("p1/ch1.xhtml", PAGE), ("p2/ch1.xhtml", PAGE)],
+        &(nav_point(1, "Part 1", "p1/ch1.xhtml", "") + &nav_point(2, "Part 2", "p2/ch1.xhtml", "")),
+    );
+    assert_eq!(rows(&book.toc), [(0, "Part 1", 0), (0, "Part 2", 1)]);
+}
+
+#[test]
+fn contents_match_percent_encoded_paths() {
+    let book = open_with_ncx(
+        &["a/x%20y.xhtml", "b/x%20y.xhtml"],
+        &[("a/x y.xhtml", PAGE), ("b/x y.xhtml", PAGE)],
+        &nav_point(1, "B", "b/x%20y.xhtml", ""),
+    );
+    assert_eq!(rows(&book.toc), [(0, "B", 1)]);
+}
+
+#[test]
+fn unresolved_contents_parent_keeps_its_children() {
+    let children = nav_point(2, "Child", "ch2.xhtml", "");
+    let book = open_with_ncx(
+        &["ch1.xhtml", "ch2.xhtml"],
+        &[("ch1.xhtml", PAGE), ("ch2.xhtml", PAGE)],
+        &(nav_point(1, "Part", "gone.xhtml", &children)
+            + &nav_point(3, "Nothing", "also-gone.xhtml", "")),
+    );
+    assert_eq!(rows(&book.toc), [(0, "Part", 1), (1, "Child", 1)]);
+}
+
+#[test]
+fn contents_come_from_the_nav_document_without_an_ncx() {
+    let nav = r##"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title/></head>
+<body>
+  <nav epub:type="landmarks"><ol><li><a href="../ch1.xhtml">Landmark</a></li></ol></nav>
+  <nav epub:type="toc"><h1>Contents</h1><ol>
+    <li><a href="../ch1.xhtml">  Chapter
+      <em>One</em> </a></li>
+    <li><span>Part</span><ol>
+      <li><a href="../text%20two/ch1.xhtml#s">Two</a></li>
+      <li><a href="gone.xhtml">Gone</a></li>
+    </ol></li>
+  </ol></nav>
+</body>
+</html>"##;
+    let book = open_with_nav(&["ch1.xhtml", "text%20two/ch1.xhtml"], nav);
+    assert_eq!(
+        rows(&book.toc),
+        [(0, "Chapter One", 0), (0, "Part", 1), (1, "Two", 1)]
+    );
+}
+
+#[test]
+fn nav_contents_are_limited_in_depth_and_size() {
+    let deep = "<li><a href=\"../ch1.xhtml\">deep</a><ol>".repeat(5_000);
+    let nav = format!(r#"<html><body><nav epub:type="toc"><ol>{deep}</ol></nav></body></html>"#);
+    let book = open_with_nav(&["ch1.xhtml"], &nav);
+    assert_eq!(rows(&book.toc).len(), 32);
+
+    let wide = "<li><a href=\"../ch1.xhtml\">wide</a></li>".repeat(10_050);
+    let nav = format!(r#"<html><body><nav epub:type="toc"><ol>{wide}</ol></nav></body></html>"#);
+    let book = open_with_nav(&["ch1.xhtml"], &nav);
+    assert_eq!(book.toc.len(), 10_000);
+}
+
+#[test]
+fn chapters_in_other_encodings_are_kept() {
+    let text = "<html><body><p>Caf\u{e9}</p></body></html>";
+    let mut le = vec![0xFF, 0xFE];
+    le.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    let mut be = vec![0xFE, 0xFF];
+    be.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+    let latin1: &[u8] = b"<html><body><p>Caf\xe9 au lait</p></body></html>";
+    let book = open_with_ncx(
+        &["le.xhtml", "be.xhtml", "latin1.xhtml"],
+        &[
+            ("le.xhtml", &le),
+            ("be.xhtml", &be),
+            ("latin1.xhtml", latin1),
+        ],
+        "",
+    );
+    assert_eq!(book.chapters.len(), 3);
+    assert_eq!(book.chapters[0].html, text);
+    assert_eq!(book.chapters[1].html, text);
+    assert!(book.chapters[2].html.contains("au lait"));
+}
+
+#[test]
+fn unreadable_chapter_keeps_its_place() {
+    let book = open_with_ncx(
+        &["missing.xhtml", "ch2.xhtml"],
+        &[("ch2.xhtml", PAGE)],
+        &nav_point(1, "Two", "ch2.xhtml", ""),
+    );
+    assert_eq!(book.chapters.len(), 2);
+    assert!(book.chapters[0].html.contains("could not be read"));
+    assert_eq!(book.chapter_paths[0], "OEBPS/missing.xhtml");
+    assert_eq!(rows(&book.toc), [(0, "Two", 1)]);
+}
+
+#[test]
+fn rejects_an_epub_with_only_binary_chapters() {
+    // Stands in for an encrypted chapter.
+    let noise: Vec<u8> = (0..=255u8).cycle().skip(128).take(4096).collect();
+    let (manifest, spine) = chapter_items(&["ch1.xhtml"]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.epub");
+    write_custom_epub(
+        &path,
+        "2.0",
+        "T",
+        &manifest,
+        &spine,
+        &[("ch1.xhtml", &noise)],
+    );
+    assert!(epub_reader::book::open(&path).is_err());
+}
+
+#[test]
+fn blank_title_falls_back_to_the_file_name() {
+    let (manifest, spine) = chapter_items(&["ch1.xhtml"]);
+    let dir = tempfile::tempdir().unwrap();
+    for (name, title) in [("empty", ""), ("spaces", "   ")] {
+        let path = dir.path().join(format!("{name}.epub"));
+        write_custom_epub(
+            &path,
+            "2.0",
+            title,
+            &manifest,
+            &spine,
+            &[("ch1.xhtml", PAGE)],
+        );
+        assert_eq!(epub_reader::book::open(&path).unwrap().title, name);
+    }
+}
+
+#[test]
+fn recognises_books_without_a_usual_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["mobi-book", "mobi-book.bin"] {
+        let path = dir.path().join(name);
+        write_mobi(&path);
+        let book = epub_reader::book::open(&path).expect("MOBI opens");
+        assert_eq!(book.format, epub_reader::book::Format::Mobi);
+    }
+    let path = dir.path().join("epub-book");
+    write_epub(&path);
+    let book = epub_reader::book::open(&path).expect("EPUB opens");
+    assert_eq!(book.format, epub_reader::book::Format::Epub);
+}
