@@ -1072,27 +1072,52 @@ fn mobi_cover_offset(mobi: &mobi::Mobi) -> Option<usize> {
     be_u32(values.first()?, 0).map(|offset| offset as usize)
 }
 
-/// Most text one PalmDOC record may expand to. The nominal size is 4096 bytes.
+/// Most text one compressed record may expand to. The nominal size is 4096 bytes.
 const MOBI_RECORD_CAP: usize = 64 * 1024;
+/// Most records of Huffman phrases read from one book.
+const MAX_HUFFMAN_RECORDS: usize = 1_024;
+/// Most Huffman phrases kept for one book.
+const MAX_HUFFMAN_PHRASES: usize = 256 * 1024;
+/// Most Huffman phrases open at once, each inside the one before.
+const MAX_HUFFMAN_DEPTH: usize = 32;
+/// Most Huffman codes read for one text record, those inside phrases included.
+/// Phrases can be empty, so the limit on text does not limit the work.
+const MAX_RECORD_CODES: usize = 4 * MOBI_RECORD_CAP;
+/// Most Huffman codes read for one book.
+const MAX_BOOK_CODES: usize = 32 * 1024 * 1024;
+
+/// How the text records are stored.
+enum TextCodec<'a> {
+    Plain,
+    PalmDoc,
+    Huffman(Huffman<'a>),
+}
 
 /// Read the text records. A character can be split across two records, so the
 /// bytes are joined before they are decoded.
 fn mobi_text(mobi: &mobi::Mobi, limits: &Limits) -> Result<String, BookError> {
-    let compressed = match mobi.compression() {
-        Compression::No => false,
-        Compression::PalmDoc => true,
+    let raw = mobi.raw_records();
+    let codec = match mobi.compression() {
+        Compression::No => TextCodec::Plain,
+        Compression::PalmDoc => TextCodec::PalmDoc,
         Compression::Huff => {
-            return Err(BookError::Unsupported(
-                "this MOBI file uses Huffman compression, which this app cannot read".to_owned(),
-            ));
+            let header = &mobi.metadata.mobi;
+            let tables = raw
+                .records()
+                .iter()
+                .map(|record| record.content)
+                .skip(header.first_huff_record as usize)
+                .take(header.huff_record_count as usize);
+            TextCodec::Huffman(Huffman::new(tables).ok_or_else(|| {
+                BookError::Parse("the tables for its Huffman compression are damaged".to_owned())
+            })?)
         }
     };
-    let raw = mobi.raw_records();
     let records = raw
         .range(mobi.readable_records_range())
         .iter()
         .map(|record| record.content);
-    let bytes = join_text_records(records, compressed, limits.text_bytes)
+    let bytes = join_text_records(records, &codec, limits.text_bytes)
         .ok_or_else(|| BookError::Unsupported("this book holds too much text".to_owned()))?;
     let bytes = anchor_mobi_links(bytes, limits.chapters);
     Ok(match mobi.text_encoding() {
@@ -1103,18 +1128,20 @@ fn mobi_text(mobi: &mobi::Mobi, limits: &Limits) -> Result<String, BookError> {
     })
 }
 
-/// Returns `None` if the text would grow past `cap` bytes.
+/// Returns `None` if the text would grow past `cap` bytes, or takes too much
+/// work to decompress.
 fn join_text_records<'a>(
     records: impl Iterator<Item = &'a [u8]>,
-    compressed: bool,
+    codec: &TextCodec,
     cap: usize,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::new();
+    let mut codes_left = MAX_BOOK_CODES;
     for record in records {
-        let text = if compressed {
-            Cow::Owned(decompress_palmdoc(record))
-        } else {
-            Cow::Borrowed(record)
+        let text = match codec {
+            TextCodec::Plain => Cow::Borrowed(record),
+            TextCodec::PalmDoc => Cow::Owned(decompress_palmdoc(record)),
+            TextCodec::Huffman(huffman) => Cow::Owned(huffman.decompress(record, &mut codes_left)?),
         };
         if text.len() > cap.saturating_sub(out.len()) {
             return None;
@@ -1168,6 +1195,179 @@ fn decompress_palmdoc(data: &[u8]) -> Vec<u8> {
     }
     out.truncate(MOBI_RECORD_CAP);
     out
+}
+
+/// A phrase that a Huffman code stands for.
+#[derive(Clone, Copy)]
+struct Phrase<'a> {
+    data: &'a [u8],
+    /// Whether `data` is text, rather than more codes.
+    literal: bool,
+}
+
+/// The tables for a book's Huffman compression. A `HUFF` record says how long
+/// each code is, and the `CDIC` records after it hold the phrases.
+struct Huffman<'a> {
+    /// For each value of a code's first byte: the code length in the low five
+    /// bits, a flag at bit 7, and the code that the first phrase of that length
+    /// would have in the top 24. Without the flag the length is only a minimum,
+    /// and `lengths` has the rest.
+    prefixes: Vec<u32>,
+    /// For each length from 1 to 32, the lowest code of that length and the
+    /// code that the first phrase would have, both aligned to 32 bits.
+    lengths: Vec<(u64, u64)>,
+    /// `None` keeps the place of a phrase that cannot be read.
+    phrases: Vec<Option<Phrase<'a>>>,
+}
+
+impl<'a> Huffman<'a> {
+    /// Returns `None` if the first record is unusable or there are no phrases.
+    fn new(mut records: impl Iterator<Item = &'a [u8]>) -> Option<Self> {
+        let huff = records
+            .next()
+            .filter(|record| record.starts_with(b"HUFF\0\0\0\x18"))?;
+        let prefixes_at = be_u32(huff, 8)? as usize;
+        let lengths_at = be_u32(huff, 12)? as usize;
+        let prefixes = (0..256)
+            .map(|i| be_u32(huff, prefixes_at.checked_add(i * 4)?))
+            .collect::<Option<_>>()?;
+        let lengths = (1..=32)
+            .map(|length| {
+                let at = lengths_at.checked_add((length as usize - 1) * 8)?;
+                let lowest = u64::from(be_u32(huff, at)?) << (32 - length);
+                Some((
+                    lowest,
+                    align_code(be_u32(huff, at.checked_add(4)?)?, length),
+                ))
+            })
+            .collect::<Option<_>>()?;
+
+        let mut phrases = Vec::new();
+        for record in records.take(MAX_HUFFMAN_RECORDS) {
+            // Phrases are numbered across records, so none can follow a gap of
+            // unknown size.
+            if read_phrases(record, &mut phrases).is_none() {
+                break;
+            }
+        }
+        if phrases.is_empty() {
+            return None;
+        }
+        Some(Huffman {
+            prefixes,
+            lengths,
+            phrases,
+        })
+    }
+
+    /// Decompress one record, up to `MOBI_RECORD_CAP` bytes. Damage ends the
+    /// record early. Returns `None` if the book has no codes left to spend.
+    fn decompress(&self, data: &[u8], codes_left: &mut usize) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let limit = MAX_RECORD_CODES.min(*codes_left);
+        let mut record_codes_left = limit;
+        // Text decoded before any damage is kept.
+        let _ = self.expand(data, &mut record_codes_left, &mut out);
+        *codes_left -= limit - record_codes_left;
+        out.truncate(MOBI_RECORD_CAP);
+        (*codes_left > 0).then_some(out)
+    }
+
+    /// Returns `None` at a code that makes no sense or goes past a limit.
+    fn expand(&self, data: &[u8], codes_left: &mut usize, out: &mut Vec<u8>) -> Option<()> {
+        // The record and the phrases open inside it, with the bits read so far.
+        let mut open = vec![(data, 0)];
+        while let Some((data, position)) = open.last_mut() {
+            if out.len() >= MOBI_RECORD_CAP {
+                break;
+            }
+            let bits_left = data.len() * 8 - *position;
+            if bits_left == 0 {
+                open.pop();
+                continue;
+            }
+            *codes_left = codes_left.checked_sub(1)?;
+            let code = code_at(data, *position);
+            let (length, first) = self.find_length(code)?;
+            // The last byte is filled up with part of a code.
+            if length as usize > bits_left {
+                open.pop();
+                continue;
+            }
+            *position += length as usize;
+
+            // Codes count down as phrase numbers count up.
+            let number = first.checked_sub(u64::from(code))? >> (32 - length);
+            let phrase = (*self.phrases.get(usize::try_from(number).ok()?)?)?;
+            if phrase.literal {
+                out.extend_from_slice(phrase.data);
+            } else if open.len() <= MAX_HUFFMAN_DEPTH {
+                open.push((phrase.data, 0));
+            } else {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// The length of the code that starts these 32 bits, and the code that the
+    /// first phrase of that length would have.
+    fn find_length(&self, code: u32) -> Option<(u32, u64)> {
+        let prefix = *self.prefixes.get((code >> 24) as usize)?;
+        let length = prefix & 0x1F;
+        if length == 0 {
+            return None;
+        }
+        if prefix & 0x80 != 0 {
+            return Some((length, align_code(prefix >> 8, length)));
+        }
+        (length..)
+            .zip(self.lengths.get(length as usize - 1..)?)
+            .find(|(_, (lowest, _))| u64::from(code) >= *lowest)
+            .map(|(length, (_, first))| (length, *first))
+    }
+}
+
+/// Add the phrases in a `CDIC` record. Returns `None` if its header is damaged.
+fn read_phrases<'a>(record: &'a [u8], phrases: &mut Vec<Option<Phrase<'a>>>) -> Option<()> {
+    const HEADER: usize = 16;
+    if !record.starts_with(b"CDIC\0\0\0\x10") {
+        return None;
+    }
+    // The first count is for the whole book; every record but the last holds
+    // two to the power of the second.
+    let total = (be_u32(record, 8)? as usize).min(MAX_HUFFMAN_PHRASES);
+    let per_record = 1usize.checked_shl(be_u32(record, 12)?)?;
+    let count = per_record.min(total.saturating_sub(phrases.len()));
+
+    let body = record.get(HEADER..)?;
+    phrases.extend((0..count).map(|i| {
+        let at = usize::from(be_u16(body, i * 2)?);
+        let size = be_u16(body, at)?;
+        let start = at + 2;
+        Some(Phrase {
+            data: body.get(start..start + usize::from(size & 0x7FFF))?,
+            literal: size & 0x8000 != 0,
+        })
+    }));
+    Some(())
+}
+
+/// Move a code of `length` bits, from 1 to 32, to the top of 32 bits and set
+/// the bits below it. The tables can hold values too large for that, so the
+/// result has room to spare.
+fn align_code(code: u32, length: u32) -> u64 {
+    ((u64::from(code) + 1) << (32 - length)) - 1
+}
+
+/// The 32 bits at a bit position, with zeros past the end of the data.
+fn code_at(data: &[u8], position: usize) -> u32 {
+    let mut window = [0u8; 8];
+    let rest = data.get(position / 8..).unwrap_or_default();
+    for (slot, &byte) in window.iter_mut().zip(rest) {
+        *slot = byte;
+    }
+    ((u64::from_be_bytes(window) << (position % 8)) >> 32) as u32
 }
 
 fn decode_windows_1252(bytes: &[u8]) -> String {
@@ -1806,14 +2006,76 @@ mod tests {
         bomb.extend(b"\x80\x0F".repeat(MOBI_RECORD_CAP));
         assert_eq!(decompress_palmdoc(&bomb).len(), MOBI_RECORD_CAP);
 
-        let join = |compressed, cap| {
+        let join = |codec, cap| {
             let records = [b"abc".as_slice(), b"-\x80\x08"];
-            join_text_records(records.into_iter(), compressed, cap)
+            join_text_records(records.into_iter(), &codec, cap)
         };
-        assert_eq!(join(true, 7).as_deref(), Some(b"abc----".as_slice()));
-        assert_eq!(join(true, 6), None);
-        assert_eq!(join(false, 6).as_deref(), Some(b"abc-\x80\x08".as_slice()));
-        assert_eq!(join(false, 5), None);
+        let (plain, palmdoc) = (|| TextCodec::Plain, || TextCodec::PalmDoc);
+        assert_eq!(join(palmdoc(), 7).as_deref(), Some(b"abc----".as_slice()));
+        assert_eq!(join(palmdoc(), 6), None);
+        assert_eq!(
+            join(plain(), 6).as_deref(),
+            Some(b"abc-\x80\x08".as_slice())
+        );
+        assert_eq!(join(plain(), 5), None);
+    }
+
+    /// Tables in which every code is one byte, and stands for the phrase with
+    /// that number.
+    fn byte_codes<'a>(phrases: &[(&'a [u8], bool)]) -> Huffman<'a> {
+        let mut all = vec![None; 256];
+        for (i, &(data, literal)) in phrases.iter().enumerate() {
+            all[255 - i] = Some(Phrase { data, literal });
+        }
+        Huffman {
+            prefixes: vec![0xFF << 8 | 0x80 | 8; 256],
+            lengths: vec![(0, 0); 32],
+            phrases: all,
+        }
+    }
+
+    #[test]
+    fn huffman_text_is_capped() {
+        let tables = byte_codes(&[(b"ab", true), (&[0; 300], false), (&[1; 300], false)]);
+        let mut codes_left = MAX_BOOK_CODES;
+        let text = tables.decompress(&[2; 300], &mut codes_left).unwrap();
+        assert_eq!(text, b"ab".repeat(MOBI_RECORD_CAP / 2));
+        // One code for each phrase, and a few for the phrases around them.
+        assert!(MAX_BOOK_CODES - codes_left < MOBI_RECORD_CAP);
+
+        let codec = TextCodec::Huffman(tables);
+        let join = |cap| join_text_records([[2].as_slice(); 3].into_iter(), &codec, cap);
+        assert_eq!(
+            join(3 * MOBI_RECORD_CAP).unwrap().len(),
+            3 * MOBI_RECORD_CAP
+        );
+        assert_eq!(join(3 * MOBI_RECORD_CAP - 1), None);
+    }
+
+    /// Phrases that add no text take work without reaching the limit on text.
+    #[test]
+    fn huffman_work_is_capped() {
+        let tables = byte_codes(&[(b"", true), (&[0; 1_000], false), (&[1; 1_000], false)]);
+        let mut codes_left = MAX_RECORD_CODES + 10;
+        assert_eq!(
+            tables.decompress(&[2; 1_000], &mut codes_left).as_deref(),
+            Some([].as_slice())
+        );
+        assert_eq!(codes_left, 10);
+        assert_eq!(tables.decompress(&[2], &mut codes_left), None);
+        assert_eq!(codes_left, 0);
+    }
+
+    #[test]
+    fn huffman_phrases_nest_up_to_the_limit() {
+        let codes: Vec<u8> = (0..=u8::MAX).collect();
+        let mut phrases = vec![(b"x".as_slice(), true)];
+        phrases.extend(codes.chunks(1).take(100).map(|code| (code, false)));
+        let tables = byte_codes(&phrases);
+        let depth = MAX_HUFFMAN_DEPTH as u8;
+        let decompress = |data: &[u8]| tables.decompress(data, &mut { MAX_BOOK_CODES }).unwrap();
+        assert_eq!(decompress(&[0, depth, 0]), b"xxx");
+        assert_eq!(decompress(&[0, depth + 1, 0]), b"x");
     }
 
     #[test]
