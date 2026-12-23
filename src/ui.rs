@@ -1,7 +1,9 @@
 //! Screens and widgets, styled with the project visual system: dark only,
 //! solid black, square corners, one beak accent.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,17 +29,72 @@ const COVER_KEY: &str = "cover:__";
 /// Book images are scaled down to these limits before upload.
 const MAX_IMAGE_WIDTH: u32 = 1600;
 const MAX_IMAGE_SIDE: u32 = 8192;
+/// Book images wider or taller than this are refused.
+const MAX_SOURCE_SIDE: u32 = 16_384;
+/// Most memory one image may take while it is decoded.
+const MAX_DECODE_BYTES: u64 = 128 << 20;
+/// Room for a decoder's own needs, on top of the pixels.
+const DECODE_OVERHEAD: u64 = 8 << 20;
+/// Memory for reading only the size of a PNG, which may hold compressed extras.
+const PNG_HEADER_BYTES: u64 = 512 << 10;
+/// Once a frame has decoded this much, other images wait for the next frame.
+const FRAME_DECODE_BYTES: u64 = 128 << 20;
+/// Most memory for the textures of a chapter's images.
+const MAX_TEXTURE_BYTES: u64 = 256 << 20;
+/// Lists, quotes, tables and contents entries nested deeper are not drawn.
+const MAX_DEPTH: usize = 32;
+/// Longest contents label shown, in characters.
+const MAX_TOC_LABEL: usize = 300;
+/// Longest link destination shown, in characters. A host name always fits.
+const MAX_LINK_LABEL: usize = 300;
+/// Longest link passed to the operating system, in bytes.
+const MAX_LINK_BYTES: usize = 2048;
 
 pub struct ReaderApp {
     pub state: State,
     screen: Screen,
     error: Option<String>,
     pending_path: Option<PathBuf>,
-    /// Images of the chapter on screen; `None` marks one that failed to load.
-    textures: HashMap<String, Option<TextureHandle>>,
+    /// Images of the chapter on screen, and the sidebar cover.
+    textures: HashMap<String, BookImage>,
     blocks: HashMap<usize, Arc<Vec<Block>>>,
     icon: Option<TextureHandle>,
     settings_open: bool,
+}
+
+/// What is known about an image the book names.
+enum BookImage {
+    /// Missing, damaged or over the limits.
+    Refused,
+    /// Stored in the book under this other name.
+    Alias(String),
+    Known {
+        /// Size of the texture, whether or not it is loaded.
+        size: [u32; 2],
+        texture: BookTexture,
+    },
+}
+
+enum BookTexture {
+    NotLoaded,
+    /// The size could be read but the picture could not.
+    Damaged,
+    Loaded {
+        handle: TextureHandle,
+        /// Number of the frame that last drew it.
+        last_drawn: u64,
+    },
+}
+
+/// Running totals for one drawing of a chapter.
+#[derive(Default)]
+struct DrawTally {
+    /// Tables drawn so far, to give each its own id.
+    tables: usize,
+    /// Memory used by the images decoded so far.
+    decoded: u64,
+    /// The book's asset keys by file name, once an image has needed them.
+    names: Option<HashMap<String, String>>,
 }
 
 enum Screen {
@@ -188,7 +245,7 @@ impl ReaderApp {
                 key,
                 Position {
                     chapter: r.chapter,
-                    fraction: r.fraction,
+                    fraction: sanitise_fraction(r.fraction),
                 },
             );
         }
@@ -240,54 +297,167 @@ impl ReaderApp {
         }
     }
 
+    /// The texture for an image that is on screen now, such as the cover.
     fn texture_for(&mut self, ctx: &Context, key: &str) -> Option<TextureHandle> {
-        if let Some(cached) = self.textures.get(key) {
-            return cached.clone();
+        let mut tally = DrawTally::default();
+        self.image_size(ctx, key, &mut tally)?;
+        self.load_texture(ctx, key, &mut tally)
+    }
+
+    /// The size an image's texture has or would have, without decoding it.
+    /// `None` means the image cannot be shown.
+    fn image_size(&mut self, ctx: &Context, key: &str, tally: &mut DrawTally) -> Option<[u32; 2]> {
+        if !self.textures.contains_key(key) {
+            let image = self.read_image_size(ctx, key, tally);
+            self.textures.insert(key.to_owned(), image);
         }
-        let handle = self.load_texture(ctx, key);
-        self.textures.insert(key.to_owned(), handle.clone());
+        let mut image = self.textures.get(key);
+        if let Some(BookImage::Alias(stored)) = image {
+            image = self.textures.get(stored);
+        }
+        match image {
+            Some(BookImage::Known { size, .. }) => Some(*size),
+            _ => None,
+        }
+    }
+
+    fn read_image_size(&mut self, ctx: &Context, key: &str, tally: &mut DrawTally) -> BookImage {
+        if let Some(bytes) = self.image_bytes(key) {
+            let max_side = ctx.input(|i| i.max_texture_side);
+            return match image_dimensions(&bytes) {
+                Some((width, height)) => BookImage::Known {
+                    size: texture_size(width, height, max_side).into(),
+                    texture: BookTexture::NotLoaded,
+                },
+                None => BookImage::Refused,
+            };
+        }
+        // Share one entry between all the names that lead to the same asset.
+        match self.asset_with_same_name(key, tally) {
+            Some(stored) => {
+                self.image_size(ctx, &stored, tally);
+                BookImage::Alias(stored)
+            }
+            None => BookImage::Refused,
+        }
+    }
+
+    /// Get an image's texture, decoding it if need be. `image_size` must have
+    /// been asked first. `None` means damaged, no room, or not this frame.
+    fn load_texture(
+        &mut self,
+        ctx: &Context,
+        key: &str,
+        tally: &mut DrawTally,
+    ) -> Option<TextureHandle> {
+        let key = match self.textures.get(key) {
+            Some(BookImage::Alias(stored)) => Cow::Owned(stored.clone()),
+            _ => Cow::Borrowed(key),
+        };
+        let key = key.as_ref();
+        let frame = ctx.cumulative_frame_nr();
+        let Some(BookImage::Known { size, texture }) = self.textures.get_mut(key) else {
+            return None;
+        };
+        let size = *size;
+        match texture {
+            BookTexture::Loaded { handle, last_drawn } => {
+                *last_drawn = frame;
+                return Some(handle.clone());
+            }
+            BookTexture::Damaged => return None,
+            BookTexture::NotLoaded => {}
+        }
+        if tally.decoded >= FRAME_DECODE_BYTES {
+            ctx.request_repaint();
+            return None;
+        }
+        if key != COVER_KEY && !self.make_room(texture_bytes(size), frame) {
+            return None;
+        }
+        let picture = self
+            .image_bytes(key)
+            .and_then(|bytes| decode_image(&bytes, size, &mut tally.decoded));
+        let handle = picture.map(|picture| {
+            // An embedded image's key can be megabytes long.
+            let name = format!("book-{}", shorten(key, 80));
+            ctx.load_texture(name, picture, TextureOptions::LINEAR)
+        });
+        let texture = match &handle {
+            Some(handle) => BookTexture::Loaded {
+                handle: handle.clone(),
+                last_drawn: frame,
+            },
+            None => BookTexture::Damaged,
+        };
+        self.textures
+            .insert(key.to_owned(), BookImage::Known { size, texture });
         handle
     }
 
-    fn load_texture(&self, ctx: &Context, key: &str) -> Option<TextureHandle> {
-        let decoded;
-        let bytes: &[u8] = if let Some(rest) = key.strip_prefix("data:") {
-            let (_, b64) = rest.split_once(',')?;
-            use base64::{Engine, engine::general_purpose::STANDARD};
-            decoded = STANDARD.decode(b64.trim()).ok()?;
-            &decoded
-        } else {
-            self.current_asset(key)?
-        };
-        let mut img = image::load_from_memory(bytes).ok()?;
-        if img.width() == 0 || img.height() == 0 {
-            return None;
+    /// Free textures not drawn this frame, longest unused first, until `bytes`
+    /// more fit in the budget. Frees nothing if that would not be enough.
+    fn make_room(&mut self, bytes: u64, frame: u64) -> bool {
+        let mut used = bytes;
+        let mut unused = Vec::new();
+        for (key, image) in &self.textures {
+            if let BookImage::Known { size, texture } = image
+                && let BookTexture::Loaded { last_drawn, .. } = texture
+                && key != COVER_KEY
+            {
+                used += texture_bytes(*size);
+                if *last_drawn < frame {
+                    unused.push((*last_drawn, texture_bytes(*size), key.clone()));
+                }
+            }
         }
-        let max_side = ctx.input(|i| i.max_texture_side);
-        let (width, height) = texture_size(img.width(), img.height(), max_side);
-        if (width, height) != (img.width(), img.height()) {
-            img = img.resize_exact(width, height, image::imageops::FilterType::Triangle);
+        let freeable: u64 = unused.iter().map(|(_, bytes, _)| bytes).sum();
+        if used - freeable > MAX_TEXTURE_BYTES {
+            return false;
         }
-        let rgba = img.to_rgba8();
-        let size = [rgba.width() as usize, rgba.height() as usize];
-        let color = ColorImage::from_rgba_unmultiplied(size, rgba.as_flat_samples().as_slice());
-        Some(ctx.load_texture(format!("book-{key}"), color, TextureOptions::LINEAR))
+        unused.sort_unstable();
+        for (_, bytes, key) in unused {
+            if used <= MAX_TEXTURE_BYTES {
+                break;
+            }
+            if let Some(BookImage::Known { texture, .. }) = self.textures.get_mut(&key) {
+                *texture = BookTexture::NotLoaded;
+                used -= bytes;
+            }
+        }
+        true
     }
 
-    fn current_asset(&self, key: &str) -> Option<&[u8]> {
+    /// The file behind an image key: embedded in the key, or one of the
+    /// book's assets under exactly that name.
+    fn image_bytes(&self, key: &str) -> Option<Cow<'_, [u8]>> {
+        if let Some(rest) = key.strip_prefix("data:") {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let (_, b64) = rest.split_once(',')?;
+            return STANDARD.decode(b64.trim()).ok().map(Cow::Owned);
+        }
         let Screen::Reader(reader) = &self.screen else {
             return None;
         };
-        let asset = reader.book.assets.get(key).or_else(|| {
-            let needle = key.rsplit('/').next().unwrap_or(key);
-            reader
-                .book
-                .assets
-                .iter()
-                .find(|(k, _)| k.rsplit('/').next() == Some(needle))
-                .map(|(_, v)| v)
+        let asset = reader.book.assets.get(key)?;
+        Some(Cow::Borrowed(asset.as_slice()))
+    }
+
+    /// Key of an asset with the same file name in some other folder.
+    fn asset_with_same_name(&self, key: &str, tally: &mut DrawTally) -> Option<String> {
+        let Screen::Reader(reader) = &self.screen else {
+            return None;
+        };
+        let file_name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_owned();
+        let names = tally.names.get_or_insert_with(|| {
+            let mut keys: Vec<&String> = reader.book.assets.keys().collect();
+            // In reverse, so that the first of several equal names is kept.
+            keys.sort_unstable_by(|a, b| b.cmp(a));
+            keys.into_iter()
+                .map(|key| (file_name(key), key.clone()))
+                .collect()
         });
-        asset.map(Vec::as_slice)
+        names.get(&file_name(key)).cloned()
     }
 
     /// Show another chapter from its top, remembering the place being left.
@@ -334,6 +504,83 @@ fn texture_size(width: u32, height: u32, max_texture_side: usize) -> (u32, u32) 
     }
     let shrink = |side: u32, max: u32| ((f64::from(side) * scale).round() as u32).clamp(1, max);
     (shrink(width, max_width), shrink(height, max_height))
+}
+
+/// Memory a texture of this size takes.
+fn texture_bytes([width, height]: [u32; 2]) -> u64 {
+    u64::from(width) * u64::from(height) * 4
+}
+
+/// Most memory to allow for decoding an image: enough for the largest pixel
+/// format, so a tiny image cannot unpack something huge.
+fn decode_allowance(width: u32, height: u32) -> u64 {
+    (u64::from(width) * u64::from(height) * 16 + DECODE_OVERHEAD).min(MAX_DECODE_BYTES)
+}
+
+fn image_reader(bytes: &[u8], max_alloc: u64) -> Option<image::ImageReader<Cursor<&[u8]>>> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_SIDE);
+    limits.max_image_height = Some(MAX_SOURCE_SIDE);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    Some(reader)
+}
+
+/// Read an image's size from its header. `None` if it is damaged or too large
+/// to decode.
+fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    use image::ImageDecoder as _;
+
+    let is_png = image::guess_format(bytes).ok()? == image::ImageFormat::Png;
+    let max_alloc = if is_png {
+        PNG_HEADER_BYTES
+    } else {
+        MAX_DECODE_BYTES
+    };
+    let decoder = image_reader(bytes, max_alloc)?.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    let largest = texture_bytes([width, height]).max(decoder.total_bytes());
+    (width > 0 && height > 0 && largest <= MAX_DECODE_BYTES).then_some((width, height))
+}
+
+/// Decode an image and scale it to `size`, adding the memory it was allowed
+/// to `spent`.
+fn decode_image(bytes: &[u8], size: [u32; 2], spent: &mut u64) -> Option<ColorImage> {
+    let (width, height) = image_dimensions(bytes)?;
+    let allowance = decode_allowance(width, height);
+    *spent = spent.saturating_add(allowance);
+    let mut picture = image_reader(bytes, allowance)?.decode().ok()?;
+    if [picture.width(), picture.height()] != size {
+        // The smoother filter works in 16 bytes a pixel, at the full width.
+        picture = if u64::from(picture.width()) * u64::from(size[1]) * 16 <= MAX_DECODE_BYTES {
+            picture.resize_exact(size[0], size[1], image::imageops::FilterType::Triangle)
+        } else {
+            picture.thumbnail_exact(size[0], size[1])
+        };
+    }
+    let rgba = picture.into_rgba8();
+    Some(ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_flat_samples().as_slice(),
+    ))
+}
+
+/// The size to draw an image at in a column `width` wide.
+fn image_draw_size([width, height]: [u32; 2], column: f32) -> Vec2 {
+    const MAX_HEIGHT: f32 = 900.0;
+    let size = Vec2::new(width.max(1) as f32, height.max(1) as f32);
+    size * (column / size.x).min(MAX_HEIGHT / size.y).min(1.0)
+}
+
+/// Cut text to `max` characters, marking the cut.
+fn shorten(text: &str, max: usize) -> Cow<'_, str> {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => Cow::Owned(format!("{}…", &text[..end])),
+        None => Cow::Borrowed(text),
+    }
 }
 
 /// Whether a key went down this frame, ignoring the repeats from holding it.
@@ -1294,7 +1541,9 @@ impl ReaderApp {
         for action in drawn {
             match action {
                 LinkAction::External(url) => {
-                    let _ = open::that_detached(url);
+                    if let Some(url) = external_url(&url) {
+                        let _ = open::that_detached(url);
+                    }
                 }
                 LinkAction::Internal(target) => {
                     let index = match &self.screen {
@@ -1353,8 +1602,11 @@ fn find_chapter(book: &Book, base: &str, target: &str) -> Option<usize> {
 }
 
 fn toc_node(ui: &mut Ui, node: &TocNode, depth: usize, current: usize, jump: &mut Option<usize>) {
+    const MIN_LABEL_WIDTH: f32 = 60.0;
+    let label = shorten(&node.label, MAX_TOC_LABEL);
     ui.horizontal(|ui| {
-        ui.add_space(8.0 + depth as f32 * 16.0);
+        let deepest = (ui.available_width() - MIN_LABEL_WIDTH).max(8.0);
+        ui.add_space((8.0 + depth as f32 * 16.0).min(deepest));
         let colour = if node.chapter == current {
             theme::BEAK
         } else {
@@ -1362,7 +1614,7 @@ fn toc_node(ui: &mut Ui, node: &TocNode, depth: usize, current: usize, jump: &mu
         };
         let response = ui.add(
             egui::Label::new(
-                RichText::new(&node.label)
+                RichText::new(label.as_ref())
                     .font(theme::body_font(theme::BODY_SIZE - 1.0))
                     .color(colour),
             )
@@ -1370,12 +1622,15 @@ fn toc_node(ui: &mut Ui, node: &TocNode, depth: usize, current: usize, jump: &mu
             .selectable(false)
             .sense(Sense::click()),
         );
-        let response = response.on_hover_text(&node.label);
+        let response = response.on_hover_text(label.as_ref());
         if response.clicked() {
             *jump = Some(node.chapter);
         }
         response.on_hover_cursor(egui::CursorIcon::PointingHand);
     });
+    if depth >= MAX_DEPTH {
+        return;
+    }
     for child in &node.children {
         toc_node(ui, child, depth + 1, current, jump);
     }
@@ -1868,7 +2123,7 @@ const TABLE_GAP: Vec2 = Vec2::new(16.0, 8.0);
 const MAX_COLUMN_WEIGHT: usize = 60;
 
 /// Character range of a link in a laid-out text, and its target.
-type LinkRange = (Range<usize>, String);
+type LinkRange<'a> = (Range<usize>, &'a str);
 
 /// Part of an inline run: text to lay out, or an image drawn as a block.
 #[derive(Debug)]
@@ -1918,7 +2173,7 @@ fn safe_font_size(size: f32) -> f32 {
 
 /// egui drops leading space from every row that is not plainly left-aligned.
 /// An invisible character in front of the space makes it count as text.
-fn keep_first_indent(job: &mut egui::text::LayoutJob, links: &mut [LinkRange]) {
+fn keep_first_indent(job: &mut egui::text::LayoutJob, links: &mut [LinkRange<'_>]) {
     const WORD_JOINER: char = '\u{2060}';
     let Some(first) = job.sections.first() else {
         return;
@@ -1953,7 +2208,7 @@ fn keep_first_indent(job: &mut egui::text::LayoutJob, links: &mut [LinkRange]) {
 
 /// The link under `pos`, which is relative to the galley's origin. The whole
 /// height of a line counts, so small footnote markers are easy to hit.
-fn link_at<'a>(galley: &egui::Galley, links: &'a [LinkRange], pos: Pos2) -> Option<&'a str> {
+fn link_at<'a>(galley: &egui::Galley, links: &[LinkRange<'a>], pos: Pos2) -> Option<&'a str> {
     let mut row_start = 0;
     for row in &galley.rows {
         if (row.min_y()..row.max_y()).contains(&pos.y) {
@@ -1970,7 +2225,7 @@ fn link_at<'a>(galley: &egui::Galley, links: &'a [LinkRange], pos: Pos2) -> Opti
                     return links
                         .iter()
                         .find(|(range, _)| range.contains(&index))
-                        .map(|(_, href)| href.as_str());
+                        .map(|(_, href)| *href);
                 }
             }
             return None;
@@ -1981,11 +2236,70 @@ fn link_at<'a>(galley: &egui::Galley, links: &'a [LinkRange], pos: Pos2) -> Opti
 }
 
 fn link_action(href: &str) -> LinkAction {
-    if href.starts_with("http://") || href.starts_with("https://") || href.starts_with("mailto:") {
+    let external = ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| after_scheme(href, scheme).is_some());
+    if external {
         LinkAction::External(href.to_owned())
     } else {
         LinkAction::Internal(href.to_owned())
     }
+}
+
+/// The rest of `url` if it starts with `scheme`, in any mix of case.
+fn after_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    let (start, rest) = url.split_at_checked(scheme.len())?;
+    start.eq_ignore_ascii_case(scheme).then_some(rest)
+}
+
+/// The address to give the operating system for a link in a book, or `None`
+/// if the link must not leave the app.
+fn external_url(url: &str) -> Option<String> {
+    if url.len() > MAX_LINK_BYTES || url.chars().any(char::is_control) {
+        return None;
+    }
+    let url = if let Some(address) = after_scheme(url, "mailto:") {
+        // Leave out any subject, text, extra recipients or attachments.
+        let address = address.split('?').next().unwrap_or_default();
+        if address.trim().is_empty() {
+            return None;
+        }
+        format!("mailto:{address}")
+    } else if after_scheme(url, "http://").is_some() || after_scheme(url, "https://").is_some() {
+        url.to_owned()
+    } else {
+        return None;
+    };
+    // These could end the argument on the command line of a browser or mail app.
+    Some(url.replace('"', "%22").replace(' ', "%20"))
+}
+
+/// Where a link leads, to show beside the pointer.
+fn link_label(href: &str) -> String {
+    let destination = match link_action(href) {
+        LinkAction::External(url) => match external_url(&url) {
+            Some(url) => without_user_info(url),
+            None => return "This link cannot be opened".to_owned(),
+        },
+        LinkAction::Internal(target) => target,
+    };
+    shorten(&destination, MAX_LINK_LABEL).replace(char::is_control, " ")
+}
+
+/// Drop the `name@` in front of a web address's host, which can be made to
+/// look like the host itself.
+fn without_user_info(url: String) -> String {
+    for scheme in ["http://", "https://"] {
+        if let Some(rest) = after_scheme(&url, scheme) {
+            // Browsers ignore extra slashes, and read `\` as a slash.
+            let rest = rest.trim_start_matches(['/', '\\']);
+            let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+            if let Some(at) = rest[..end].rfind('@') {
+                return format!("{scheme}{}", &rest[at + 1..]);
+            }
+        }
+    }
+    url
 }
 
 /// Width of a list's marker column, given the widths of its markers.
@@ -2071,9 +2385,10 @@ fn draw_blocks(
         app,
         base,
         chapter,
-        tables: &mut 0,
+        tally: &mut DrawTally::default(),
         actions: Vec::new(),
         indent: 0.0,
+        depth: 0,
     };
     view.blocks(blocks);
     view.actions
@@ -2084,14 +2399,18 @@ struct DrawView<'a> {
     app: &'a mut ReaderApp,
     base: &'a str,
     chapter: usize,
-    /// Tables drawn so far in this chapter, to give each its own id.
-    tables: &'a mut usize,
+    tally: &'a mut DrawTally,
     actions: Vec<LinkAction>,
     indent: f32,
+    /// How many lists, quotes and tables this is inside.
+    depth: usize,
 }
 
 impl DrawView<'_> {
     fn blocks(&mut self, blocks: &[Block]) {
+        if self.depth > MAX_DEPTH {
+            return;
+        }
         for block in blocks {
             if block.is_empty() {
                 continue;
@@ -2157,7 +2476,8 @@ impl DrawView<'_> {
                     let app = &mut *self.app;
                     let base = self.base;
                     let chapter = self.chapter;
-                    let tables = &mut *self.tables;
+                    let tally = &mut *self.tally;
+                    let depth = self.depth;
                     let mut item_actions = Vec::new();
                     let ui = &mut *self.ui;
                     ui.horizontal_top(|ui| {
@@ -2187,9 +2507,10 @@ impl DrawView<'_> {
                                 app,
                                 base,
                                 chapter,
-                                tables,
+                                tally,
                                 actions: Vec::new(),
                                 indent: 0.0,
+                                depth: depth + 1,
                             };
                             view.blocks(item);
                             item_actions = view.actions;
@@ -2206,7 +2527,8 @@ impl DrawView<'_> {
                 let app = &mut *self.app;
                 let base = self.base;
                 let chapter = self.chapter;
-                let tables = &mut *self.tables;
+                let tally = &mut *self.tally;
+                let depth = self.depth;
                 let mut inner_actions = Vec::new();
                 let ui = &mut *self.ui;
                 ui.horizontal_top(|ui| {
@@ -2217,9 +2539,10 @@ impl DrawView<'_> {
                             app,
                             base,
                             chapter,
-                            tables,
+                            tally,
                             actions: Vec::new(),
                             indent: 0.0,
+                            depth: depth + 1,
                         };
                         view.blocks(inner);
                         inner_actions = view.actions;
@@ -2274,7 +2597,7 @@ impl DrawView<'_> {
         let available = self.ui.available_width() - self.indent;
         let min = (self.app.state.font_size * 4.0).max(80.0);
         let widths = column_widths(&column_weights(rows), available, min);
-        *self.tables = self.tables.wrapping_add(1);
+        self.tally.tables = self.tally.tables.wrapping_add(1);
         if table_width(&widths) <= available + 1.0 {
             self.table_rows(rows, &widths);
             return;
@@ -2283,8 +2606,9 @@ impl DrawView<'_> {
         let app = &mut *self.app;
         let base = self.base;
         let chapter = self.chapter;
-        let id = ("table", chapter, *self.tables);
-        let tables = &mut *self.tables;
+        let id = ("table", chapter, self.tally.tables);
+        let tally = &mut *self.tally;
+        let depth = self.depth;
         let mut actions = Vec::new();
         ScrollArea::horizontal().id_salt(id).show(self.ui, |ui| {
             let mut view = DrawView {
@@ -2292,9 +2616,10 @@ impl DrawView<'_> {
                 app,
                 base,
                 chapter,
-                tables,
+                tally,
                 actions: Vec::new(),
                 indent: 0.0,
+                depth,
             };
             view.table_rows(rows, &widths);
             // Room for the scroll bar, which floats over the content.
@@ -2325,9 +2650,10 @@ impl DrawView<'_> {
                     app: self.app,
                     base: self.base,
                     chapter: self.chapter,
-                    tables: self.tables,
+                    tally: self.tally,
                     actions: Vec::new(),
                     indent: 0.0,
+                    depth: self.depth + 1,
                 };
                 view.blocks(cell);
                 self.actions.append(&mut view.actions);
@@ -2360,8 +2686,9 @@ impl DrawView<'_> {
         scale: f32,
         heading: bool,
     ) {
+        let width = self.text_width();
         let mut first_indent = if first_indent.is_finite() {
-            first_indent
+            first_indent.clamp(-width, width)
         } else {
             0.0
         };
@@ -2402,7 +2729,7 @@ impl DrawView<'_> {
         job.justify = align == HtmlAlign::Justify;
         job.break_on_newline = true;
 
-        let mut link_ranges: Vec<LinkRange> = Vec::new();
+        let mut link_ranges: Vec<LinkRange<'_>> = Vec::new();
         let mut char_count = 0;
         for inline in inlines {
             match inline {
@@ -2451,7 +2778,7 @@ impl DrawView<'_> {
                     let char_start = char_count;
                     char_count += text.chars().count();
                     if let Some(href) = href {
-                        link_ranges.push((char_start..char_count, href.clone()));
+                        link_ranges.push((char_start..char_count, href.as_str()));
                     }
                 }
                 Inline::Break => {
@@ -2524,50 +2851,75 @@ impl DrawView<'_> {
         }
 
         let link_under = |pos: Pos2| link_at(&galley, &link_ranges, pos - origin.to_vec2());
-        if response.hover_pos().and_then(link_under).is_some() {
-            self.ui
-                .ctx()
-                .set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
         if response.clicked()
             && let Some(href) = response.interact_pointer_pos().and_then(link_under)
         {
             self.actions.push(link_action(href));
         }
+        if let Some(href) = response.hover_pos().and_then(link_under) {
+            self.ui
+                .ctx()
+                .set_cursor_icon(egui::CursorIcon::PointingHand);
+            response.on_hover_ui_at_pointer(|ui| {
+                ui.set_max_width(ui.spacing().tooltip_width);
+                ui.label(
+                    RichText::new(link_label(href))
+                        .font(theme::label_font())
+                        .color(theme::TEXT),
+                );
+            });
+        }
     }
 
     fn image(&mut self, src: &str, alt: &str) {
         let key = if src.starts_with("recindex:") || src.starts_with("data:") {
-            src.to_owned()
+            Cow::Borrowed(src)
         } else {
-            crate::book::resolve_href(self.base, src)
+            Cow::Owned(crate::book::resolve_href(self.base, src))
         };
+        // An embedded image's source can be megabytes long.
+        let label = shorten(if alt.is_empty() { src } else { alt }, 120);
+        let label = format!("[image: {label}]");
         let ctx = self.ui.ctx().clone();
-        let texture = self.app.texture_for(&ctx, &key);
-        match texture {
-            Some(texture) => {
-                let width = self.text_width();
-                let [sx, sy] = texture.size();
-                let (sx, sy) = (sx as f32, sy as f32);
-                let aspect = sy / sx.max(1.0);
-                let draw_width = width.min(sx);
-                let max = Vec2::new(draw_width, (draw_width * aspect).min(900.0));
-                self.ui.add(Image::new(&texture).max_size(max));
-            }
+        let Some(size) = self.app.image_size(&ctx, &key, self.tally) else {
+            self.ui.label(
+                RichText::new(label)
+                    .font(theme::reading_font(
+                        self.app.state.typeface,
+                        self.app.state.font_size * 0.9,
+                    ))
+                    .color(theme::MUTED)
+                    .italics(),
+            );
+            return;
+        };
+
+        // The space is the same whether or not the picture is loaded, so the
+        // page does not move when it appears.
+        let size = image_draw_size(size, self.text_width());
+        let (rect, response) = self.ui.allocate_exact_size(size, Sense::hover());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Image, self.ui.is_enabled(), shorten(alt, 120))
+        });
+        if !self.ui.is_rect_visible(rect) {
+            return;
+        }
+        match self.app.load_texture(&ctx, &key, self.tally) {
+            Some(texture) => Image::new(&texture).paint_at(self.ui, rect),
             None => {
-                // An embedded image's source can be megabytes long.
-                let label: String = if alt.is_empty() { src } else { alt }
-                    .chars()
-                    .take(120)
-                    .collect();
-                self.ui.label(
-                    RichText::new(format!("[image: {label}]"))
-                        .font(theme::reading_font(
-                            self.app.state.typeface,
-                            self.app.state.font_size * 0.9,
-                        ))
-                        .color(theme::MUTED)
-                        .italics(),
+                let painter = self.ui.painter_at(rect);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0, theme::LINE),
+                    StrokeKind::Inside,
+                );
+                painter.text(
+                    rect.left_top() + Vec2::splat(8.0),
+                    Align2::LEFT_TOP,
+                    label,
+                    theme::label_font(),
+                    theme::MUTED,
                 );
             }
         }
@@ -2742,7 +3094,16 @@ mod painter_tests {
             screen: Screen::Home,
             error: None,
             pending_path: None,
-            textures: HashMap::from([("pic.png".to_owned(), Some(texture))]),
+            textures: HashMap::from([(
+                "pic.png".to_owned(),
+                BookImage::Known {
+                    size: [200, 100],
+                    texture: BookTexture::Loaded {
+                        handle: texture,
+                        last_drawn: 0,
+                    },
+                },
+            )]),
             blocks: HashMap::new(),
             icon: None,
             settings_open: false,
@@ -3139,6 +3500,415 @@ mod painter_tests {
         // egui paints a warning over the page when two widgets share an id.
         for (_, galley) in painted(&drawn) {
             assert!(!galley.text().contains("use of"), "{}", galley.text());
+        }
+    }
+
+    /// Stack for tests that check nesting, half of what Windows gives the app.
+    const SMALL_STACK: usize = 512 * 1024;
+
+    fn on_small_stack(run: impl FnOnce() + Send) {
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(SMALL_STACK);
+            thread.spawn_scoped(scope, run).unwrap().join().unwrap();
+        });
+    }
+
+    fn has_text(drawn: &Drawn, wanted: &str) -> bool {
+        painted(drawn)
+            .iter()
+            .any(|(_, galley)| galley.text() == wanted)
+    }
+
+    #[test]
+    fn deep_nesting_stops_at_the_limit() {
+        let nest = |kind: usize, inner: Vec<Block>| match kind {
+            0 => Block::Quote(inner),
+            1 => Block::List {
+                ordered: true,
+                start: 1,
+                items: vec![inner],
+            },
+            2 => Block::Table(vec![vec![inner]]),
+            // Too many columns to fit, so it scrolls sideways.
+            _ => Block::Table(vec![vec![inner], vec![vec![]; 12]]),
+        };
+        let ctx = context();
+        let mut app = app(&ctx);
+        frame(
+            &ctx,
+            &mut app,
+            &[para(vec![text("warm up")], HtmlAlign::Left)],
+            vec![],
+        );
+        for kind in 0..4 {
+            let mut blocks = vec![para(vec![text("bottom")], HtmlAlign::Left)];
+            for level in (0..500).rev() {
+                let mut inner = vec![para(vec![text(&format!("at {level}"))], HtmlAlign::Left)];
+                inner.append(&mut blocks);
+                blocks = inner;
+                if level > 0 {
+                    blocks = vec![nest(kind, blocks)];
+                }
+            }
+            on_small_stack(|| {
+                let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+                assert!(drawn.bounds.is_finite());
+                assert!(!has_text(&drawn, &format!("at {}", MAX_DEPTH + 1)));
+                assert!(has_text(&drawn, "at 1"));
+            });
+        }
+    }
+
+    #[test]
+    fn text_is_drawn_down_to_the_depth_limit() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let nested = |depth: usize| {
+            let mut block = para(vec![text("inside")], HtmlAlign::Left);
+            for _ in 0..depth {
+                block = Block::Quote(vec![block]);
+            }
+            [block]
+        };
+        let drawn = frame(&ctx, &mut app, &nested(MAX_DEPTH), vec![]);
+        assert!(has_text(&drawn, "inside"));
+        let drawn = frame(&ctx, &mut app, &nested(MAX_DEPTH + 1), vec![]);
+        assert!(!has_text(&drawn, "inside"));
+    }
+
+    #[test]
+    fn deep_contents_stop_at_the_limit() {
+        let mut node = TocNode {
+            label: "bottom".to_owned(),
+            chapter: 0,
+            children: Vec::new(),
+        };
+        for _ in 0..500 {
+            node = TocNode {
+                label: "é".repeat(5000),
+                chapter: 0,
+                children: vec![node],
+            };
+        }
+        let ctx = context();
+        on_small_stack(|| {
+            let mut width = 0.0;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_max_width(TOC_WIDTH);
+                toc_node(ui, &node, 0, 1, &mut None);
+                width = ui.min_rect().width();
+            });
+            output.textures_delta.clear();
+            let rows = output
+                .shapes
+                .iter()
+                .filter(|clipped| matches!(clipped.shape, egui::Shape::Text(_)))
+                .count();
+            assert_eq!(rows, MAX_DEPTH + 1);
+            assert!(width <= TOC_WIDTH + 1.0);
+        });
+    }
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(width, height)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    /// A PNG whose header claims another size. The checksum is made to match.
+    fn png_claiming(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = png(1, 1);
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        let mut crc = u32::MAX;
+        for byte in &bytes[12..29] {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        bytes
+    }
+
+    fn open_test_book(app: &mut ReaderApp, assets: Vec<(&str, Vec<u8>)>) {
+        app.screen = Screen::Reader(Box::new(ReaderState {
+            book: Book {
+                title: String::new(),
+                author: None,
+                format: crate::book::Format::Epub,
+                path: PathBuf::new(),
+                chapters: Vec::new(),
+                toc: Vec::new(),
+                chapter_paths: Vec::new(),
+                assets: assets
+                    .into_iter()
+                    .map(|(key, bytes)| (key.to_owned(), bytes))
+                    .collect(),
+            },
+            chapter: 0,
+            show_toc: false,
+            fraction: 0.0,
+            restore: None,
+            pending_offset: None,
+            toc: Arc::default(),
+            prefs: LayoutPrefs::of(&app.state),
+        }));
+    }
+
+    fn is_loaded(app: &ReaderApp, key: &str) -> bool {
+        matches!(
+            app.textures.get(key),
+            Some(BookImage::Known {
+                texture: BookTexture::Loaded { .. },
+                ..
+            })
+        )
+    }
+
+    fn picture_block(src: &str) -> Block {
+        Block::Image {
+            src: src.to_owned(),
+            alt: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_images_on_screen_are_decoded() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        open_test_book(
+            &mut app,
+            vec![("a.png", png(300, 500)), ("b.png", png(300, 500))],
+        );
+        let blocks = [
+            picture_block("a.png"),
+            para(vec![text(&"line ".repeat(500))], HtmlAlign::Left),
+            picture_block("b.png"),
+        ];
+        let first = frame(&ctx, &mut app, &blocks, vec![]);
+        assert!(is_loaded(&app, "a.png"));
+        assert!(!is_loaded(&app, "b.png"));
+        assert!(app.textures.contains_key("b.png"));
+
+        // Scrolled to the end, the second one appears without moving anything.
+        let pos = Pos2::new(100.0, 100.0);
+        let mut last = first.bounds;
+        for _ in 0..60 {
+            let scroll = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -2000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let events = vec![egui::Event::PointerMoved(pos), scroll];
+            last = frame(&ctx, &mut app, &blocks, events).bounds;
+        }
+        assert!(is_loaded(&app, "b.png"));
+        assert_eq!(last.height(), first.bounds.height());
+    }
+
+    #[test]
+    fn names_for_the_same_asset_share_one_texture() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        open_test_book(&mut app, vec![("images/a.png", png(30, 20))]);
+        let blocks = ["images/a.png", "x/a.png", "y/a.png"].map(picture_block);
+        frame(&ctx, &mut app, &blocks, vec![]);
+        assert!(is_loaded(&app, "images/a.png"));
+        for key in ["x/a.png", "y/a.png"] {
+            assert!(matches!(&app.textures[key], BookImage::Alias(k) if k == "images/a.png"));
+        }
+    }
+
+    #[test]
+    fn oversized_and_damaged_images_are_refused() {
+        assert_eq!(image_dimensions(&png(3, 2)), Some((3, 2)));
+        assert_eq!(image_dimensions(&png_claiming(9, 7)), Some((9, 7)));
+        assert_eq!(image_dimensions(&png_claiming(16_385, 1)), None);
+        assert_eq!(image_dimensions(&png_claiming(1, 16_385)), None);
+        assert_eq!(image_dimensions(&png_claiming(8000, 8000)), None);
+        assert_eq!(image_dimensions(&png_claiming(u32::MAX, u32::MAX)), None);
+        assert_eq!(image_dimensions(b"not a picture"), None);
+        assert_eq!(image_dimensions(&[]), None);
+
+        let ctx = context();
+        let mut app = app(&ctx);
+        open_test_book(
+            &mut app,
+            vec![
+                ("huge.png", png_claiming(16_000, 16_000)),
+                ("cut.png", png_claiming(90, 70)),
+            ],
+        );
+        let blocks = ["huge.png", "cut.png", "data:image/png;base64,!!"].map(picture_block);
+        let first = frame(&ctx, &mut app, &blocks, vec![]);
+        assert!(matches!(app.textures["huge.png"], BookImage::Refused));
+        assert!(matches!(
+            app.textures["cut.png"],
+            BookImage::Known {
+                size: [90, 70],
+                texture: BookTexture::Damaged
+            }
+        ));
+
+        // Not looked at again: good files under the same names change nothing.
+        open_test_book(
+            &mut app,
+            vec![("huge.png", png(5, 5)), ("cut.png", png(90, 70))],
+        );
+        let second = frame(&ctx, &mut app, &blocks, vec![]);
+        assert!(matches!(app.textures["huge.png"], BookImage::Refused));
+        assert!(!is_loaded(&app, "cut.png"));
+        assert_eq!(first.bounds, second.bounds);
+    }
+
+    #[test]
+    fn large_images_are_scaled_to_the_texture_size() {
+        for (width, height) in [(3000, 40), (40, 9000)] {
+            let size = texture_size(width, height, 16_384).into();
+            let mut spent = 0;
+            let picture = decode_image(&png(width, height), size, &mut spent).unwrap();
+            assert_eq!(picture.size.map(|side| side as u32), size);
+            assert!(spent >= DECODE_OVERHEAD);
+        }
+    }
+
+    #[test]
+    fn images_beyond_the_frame_allowance_wait_their_turn() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let names: Vec<String> = (0..40).map(|i| format!("{i}.png")).collect();
+        let assets = names.iter().map(|name| (name.as_str(), png(2, 2)));
+        open_test_book(&mut app, assets.collect());
+        let rows = names
+            .chunks(4)
+            .map(|row| row.iter().map(|name| vec![picture_block(name)]).collect())
+            .collect();
+        let blocks = [Block::Table(rows)];
+        let loaded = |app: &ReaderApp| names.iter().filter(|name| is_loaded(app, name)).count();
+        frame(&ctx, &mut app, &blocks, vec![]);
+        let first = loaded(&app);
+        assert!((1..40).contains(&first), "{first} loaded at once");
+        for _ in 0..10 {
+            frame(&ctx, &mut app, &blocks, vec![]);
+        }
+        assert_eq!(loaded(&app), 40);
+    }
+
+    #[test]
+    fn textures_not_on_screen_make_room_for_new_ones() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        app.textures.clear();
+        // Each counts as 50 MiB, so five fit in the budget.
+        let size = [1600, 8192];
+        let add = |app: &mut ReaderApp, key: &str, last_drawn| {
+            let image = ColorImage::filled([1, 1], theme::BEAK);
+            let handle = ctx.load_texture(key, image, TextureOptions::LINEAR);
+            let texture = BookTexture::Loaded { handle, last_drawn };
+            let image = BookImage::Known { size, texture };
+            app.textures.insert(key.to_owned(), image);
+        };
+        add(&mut app, COVER_KEY, 0);
+        for (key, last_drawn) in [("a", 7), ("b", 9), ("c", 8), ("d", 9), ("e", 6)] {
+            add(&mut app, key, last_drawn);
+        }
+        assert!(app.make_room(texture_bytes(size), 9));
+        let left = |app: &ReaderApp| {
+            let keys = [COVER_KEY, "a", "b", "c", "d", "e"];
+            keys.map(|key| is_loaded(app, key))
+        };
+        assert_eq!(left(&app), [true, true, true, true, true, false]);
+
+        assert!(app.make_room(texture_bytes(size) * 3, 9));
+        assert_eq!(left(&app), [true, false, true, false, true, false]);
+
+        // The two in use this frame stay, and so nothing else is freed.
+        assert!(!app.make_room(texture_bytes(size) * 4, 9));
+        assert_eq!(left(&app), [true, false, true, false, true, false]);
+    }
+
+    #[test]
+    fn only_safe_links_leave_the_app() {
+        for (href, expected) in [
+            (
+                "https://example.com/a?b#c",
+                Some("https://example.com/a?b#c"),
+            ),
+            ("HTTP://example.com", Some("HTTP://example.com")),
+            (
+                "MailTo:a@example.com?subject=x&bcc=b",
+                Some("mailto:a@example.com"),
+            ),
+            ("mailto:?to=a@example.com", None),
+            (
+                "https://example.com/\" --x",
+                Some("https://example.com/%22%20--x"),
+            ),
+            ("https://example.com/\nx", None),
+            ("https://example.com/\0", None),
+            ("file:///C:/x.exe", None),
+            ("javascript:alert(1)", None),
+            ("é", None),
+            ("", None),
+        ] {
+            assert_eq!(external_url(href).as_deref(), expected, "{href:?}");
+        }
+        let url = |len: usize| format!("https://{}", "a".repeat(len - 8));
+        assert!(external_url(&url(MAX_LINK_BYTES)).is_some());
+        assert!(external_url(&url(MAX_LINK_BYTES + 1)).is_none());
+        assert!(matches!(link_action("HTTPS://x"), LinkAction::External(_)));
+        assert!(matches!(link_action("file:///x"), LinkAction::Internal(_)));
+    }
+
+    #[test]
+    fn link_labels_show_where_the_link_goes() {
+        assert_eq!(link_label("notes.xhtml#n1"), "notes.xhtml#n1");
+        assert_eq!(link_label("mailto:a@b.nz?body=x"), "mailto:a@b.nz");
+        assert_eq!(link_label("https://a\u{7}b"), "This link cannot be opened");
+        for href in [
+            "https://www.bank.example@evil.example/a@b",
+            "HTTPS:///x:y@www.bank.example@evil.example/a@b",
+        ] {
+            assert_eq!(link_label(href), "https://evil.example/a@b");
+        }
+        assert_eq!(link_label("http://a.example\\@b"), "http://a.example\\@b");
+        let long = link_label(&format!("https://example.com/{}", "é".repeat(600)));
+        assert_eq!(long.chars().count(), MAX_LINK_LABEL + 1);
+        assert!(long.starts_with("https://example.com/é") && long.ends_with("é…"));
+    }
+
+    #[test]
+    fn resting_on_a_link_shows_its_destination() {
+        let ctx = context();
+        ctx.global_style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut app = app(&ctx);
+        let blocks = [para(
+            vec![text("ab "), link("7", "https://example.com/x"), text(" cd")],
+            HtmlAlign::Left,
+        )];
+        let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+        let on_link = glyph_rect(&drawn, '7').center();
+        let beside = glyph_rect(&drawn, 'd').center();
+        for (pos, shown) in [(on_link, true), (beside, false)] {
+            frame(
+                &ctx,
+                &mut app,
+                &blocks,
+                vec![egui::Event::PointerMoved(pos)],
+            );
+            let mut drawn = frame(&ctx, &mut app, &blocks, vec![]);
+            for _ in 0..3 {
+                drawn = frame(&ctx, &mut app, &blocks, vec![]);
+            }
+            assert_eq!(has_text(&drawn, "https://example.com/x"), shown);
         }
     }
 }
