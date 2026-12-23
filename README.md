@@ -16,7 +16,7 @@ Reads **EPUB**, **KEPUB** (Kobo EPUB) and **MOBI**.
 | Contents | Settings |
 | :---: | :---: |
 | [![Contents](docs/img/contents.png)](docs/img/contents.png) | [![Settings](docs/img/settings.png)](docs/img/settings.png) |
-| The contents sidebar shows the cover and chapter jumps. | UI scale, text size, line spacing and column width. |
+| The contents sidebar shows the cover and chapter jumps. | Typeface, text size, line spacing, UI scale and column width. |
 
 ## Features
 
