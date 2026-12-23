@@ -20,14 +20,22 @@ use crate::theme;
 const WINDOW_ICON: &[u8] = include_bytes!("../assets/icon-256.png");
 const BAR_HEIGHT: f32 = 48.0;
 const TOC_WIDTH: f32 = 190.0;
+/// How close to the window edge the pointer must be to resize the window.
+const RESIZE_MARGIN: i8 = 5;
+/// The sidebar cover's key, as stored in the book's assets.
+const COVER_KEY: &str = "cover:__";
+/// Book images are scaled down to these limits before upload.
+const MAX_IMAGE_WIDTH: u32 = 1600;
+const MAX_IMAGE_SIDE: u32 = 8192;
 
 pub struct ReaderApp {
     pub state: State,
     screen: Screen,
     error: Option<String>,
     pending_path: Option<PathBuf>,
-    textures: HashMap<String, TextureHandle>,
-    blocks: HashMap<usize, Vec<Block>>,
+    /// Images of the chapter on screen; `None` marks one that failed to load.
+    textures: HashMap<String, Option<TextureHandle>>,
+    blocks: HashMap<usize, Arc<Vec<Block>>>,
     icon: Option<TextureHandle>,
     settings_open: bool,
 }
@@ -45,6 +53,38 @@ struct ReaderState {
     fraction: f32,
     restore: Option<f32>,
     pending_offset: Option<f32>,
+    /// Taken from the book, so drawing can share it without copying the tree.
+    toc: Arc<Vec<TocNode>>,
+    /// The preferences the chapter was last laid out with.
+    prefs: LayoutPrefs,
+}
+
+/// The reading preferences that change the height of a chapter.
+#[derive(Clone, Copy, PartialEq)]
+struct LayoutPrefs {
+    font_size: f32,
+    line_height: f32,
+    column_width: f32,
+}
+
+impl LayoutPrefs {
+    fn of(state: &State) -> Self {
+        Self {
+            font_size: state.font_size,
+            line_height: state.line_height,
+            column_width: state.column_width,
+        }
+    }
+}
+
+impl ReaderState {
+    /// Keep the same place in the chapter when the layout preferences change.
+    fn follow_preferences(&mut self, prefs: LayoutPrefs) {
+        if self.prefs != prefs {
+            self.prefs = prefs;
+            self.restore.get_or_insert(self.fraction);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -101,8 +141,12 @@ impl ReaderApp {
     }
 
     fn open_book(&mut self, path: PathBuf, ctx: &Context) {
+        // Keep the current book's place before anything replaces it.
+        self.save_position();
+        self.state.save();
+        let path = absolute_path(path);
         match crate::book::open(&path) {
-            Ok(book) => {
+            Ok(mut book) => {
                 let key = path.to_string_lossy().to_string();
                 let saved = self.state.positions.get(&key).copied();
                 self.state.note_recent(&key, &book.title);
@@ -113,7 +157,8 @@ impl ReaderApp {
                 let chapter = saved
                     .map(|p| p.chapter.min(book.chapters.len().saturating_sub(1)))
                     .unwrap_or(0);
-                let fraction = saved.map(|p| p.fraction).unwrap_or(0.0);
+                let fraction = sanitise_fraction(saved.map(|p| p.fraction).unwrap_or(0.0));
+                let toc = Arc::new(std::mem::take(&mut book.toc));
                 self.screen = Screen::Reader(Box::new(ReaderState {
                     chapter,
                     fraction,
@@ -121,14 +166,14 @@ impl ReaderApp {
                     book,
                     show_toc: false,
                     pending_offset: None,
+                    toc,
+                    prefs: LayoutPrefs::of(&self.state),
                 }));
-                ctx.request_repaint();
             }
-            Err(e) => {
-                self.error = Some(e.to_string());
-                self.screen = Screen::Home;
-            }
+            // Stay on the current screen and report the problem there.
+            Err(e) => self.error = Some(e.to_string()),
         }
+        ctx.request_repaint();
     }
 
     fn save_position(&mut self) {
@@ -147,7 +192,37 @@ impl ReaderApp {
     fn go_home(&mut self) {
         self.save_position();
         self.state.save();
+        self.error = None;
         self.screen = Screen::Home;
+    }
+
+    /// The home screen lists its own errors; other screens show them here,
+    /// under the title bar.
+    fn error_bar(&mut self, ui: &mut Ui) {
+        let Some(message) = self.error.clone() else {
+            return;
+        };
+        let mut dismiss = false;
+        egui::Panel::top("open_error")
+            .frame(
+                Frame::NONE
+                    .fill(theme::BLACK)
+                    .inner_margin(Margin::symmetric(16, 8)),
+            )
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(message)
+                            .font(theme::label_font())
+                            .color(theme::BEAK),
+                    );
+                    dismiss = link_button(ui, "Dismiss").clicked();
+                });
+            });
+        if dismiss {
+            self.error = None;
+            ui.ctx().request_repaint();
+        }
     }
 
     fn pick_file(&mut self, ctx: &Context) {
@@ -161,43 +236,109 @@ impl ReaderApp {
     }
 
     fn texture_for(&mut self, ctx: &Context, key: &str) -> Option<TextureHandle> {
-        if let Some(handle) = self.textures.get(key) {
-            return Some(handle.clone());
+        if let Some(cached) = self.textures.get(key) {
+            return cached.clone();
         }
-        let bytes: Vec<u8> = if let Some(rest) = key.strip_prefix("data:") {
+        let handle = self.load_texture(ctx, key);
+        self.textures.insert(key.to_owned(), handle.clone());
+        handle
+    }
+
+    fn load_texture(&self, ctx: &Context, key: &str) -> Option<TextureHandle> {
+        let decoded;
+        let bytes: &[u8] = if let Some(rest) = key.strip_prefix("data:") {
             let (_, b64) = rest.split_once(',')?;
             use base64::{Engine, engine::general_purpose::STANDARD};
-            STANDARD.decode(b64.trim()).ok()?
+            decoded = STANDARD.decode(b64.trim()).ok()?;
+            &decoded
         } else {
             self.current_asset(key)?
         };
-        let mut img = image::load_from_memory(&bytes).ok()?;
-        if img.width() > 1600 {
-            let height = (img.height() as f32 * 1600.0 / img.width() as f32) as u32;
-            img = img.resize_exact(1600, height.max(1), image::imageops::FilterType::Triangle);
+        let mut img = image::load_from_memory(bytes).ok()?;
+        if img.width() == 0 || img.height() == 0 {
+            return None;
+        }
+        let max_side = ctx.input(|i| i.max_texture_side);
+        let (width, height) = texture_size(img.width(), img.height(), max_side);
+        if (width, height) != (img.width(), img.height()) {
+            img = img.resize_exact(width, height, image::imageops::FilterType::Triangle);
         }
         let rgba = img.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
         let color = ColorImage::from_rgba_unmultiplied(size, rgba.as_flat_samples().as_slice());
-        let handle = ctx.load_texture(format!("book-{key}"), color, TextureOptions::LINEAR);
-        self.textures.insert(key.to_owned(), handle.clone());
-        Some(handle)
+        Some(ctx.load_texture(format!("book-{key}"), color, TextureOptions::LINEAR))
     }
 
-    fn current_asset(&self, key: &str) -> Option<Vec<u8>> {
+    fn current_asset(&self, key: &str) -> Option<&[u8]> {
         let Screen::Reader(reader) = &self.screen else {
             return None;
         };
-        reader.book.assets.get(key).cloned().or_else(|| {
+        let asset = reader.book.assets.get(key).or_else(|| {
             let needle = key.rsplit('/').next().unwrap_or(key);
             reader
                 .book
                 .assets
                 .iter()
                 .find(|(k, _)| k.rsplit('/').next() == Some(needle))
-                .map(|(_, v)| v.clone())
-        })
+                .map(|(_, v)| v)
+        });
+        asset.map(Vec::as_slice)
     }
+
+    /// Show another chapter from its top, remembering the place being left.
+    fn change_chapter(&mut self, chapter: usize) {
+        self.save_position();
+        if let Screen::Reader(reader) = &mut self.screen {
+            reader.chapter = chapter;
+            reader.fraction = 0.0;
+            reader.restore = Some(0.0);
+            reader.pending_offset = None;
+            // Free the old chapter's images; the sidebar still needs the cover.
+            self.textures.retain(|key, _| key == COVER_KEY);
+        }
+    }
+}
+
+/// Make a book path absolute, so one book has one key however it was opened.
+/// Not `canonicalize`, which adds a `\\?\` prefix on Windows.
+fn absolute_path(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
+/// A saved scroll fraction that is safe to use.
+fn sanitise_fraction(fraction: f32) -> f32 {
+    if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// The size to upload an image at: within the width limit, with neither side
+/// longer than the graphics card allows, keeping the shape.
+fn texture_size(width: u32, height: u32, max_texture_side: usize) -> (u32, u32) {
+    let max_height = u32::try_from(max_texture_side)
+        .unwrap_or(MAX_IMAGE_SIDE)
+        .clamp(1, MAX_IMAGE_SIDE);
+    let max_width = max_height.min(MAX_IMAGE_WIDTH);
+    let (width, height) = (width.max(1), height.max(1));
+    let scale =
+        (f64::from(max_width) / f64::from(width)).min(f64::from(max_height) / f64::from(height));
+    if scale >= 1.0 {
+        return (width, height);
+    }
+    let shrink = |side: u32, max: u32| ((f64::from(side) * scale).round() as u32).clamp(1, max);
+    (shrink(width, max_width), shrink(height, max_height))
+}
+
+/// Whether a key went down this frame, ignoring the repeats from holding it.
+fn first_press(events: &[egui::Event], wanted: Key) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key { key, pressed: true, repeat: false, .. } if *key == wanted
+        )
+    })
 }
 
 impl eframe::App for ReaderApp {
@@ -214,6 +355,14 @@ impl eframe::App for ReaderApp {
 
         let bar = self.top_bar(root);
         self.apply_bar_actions(bar.actions, &ctx);
+
+        // Book images are only needed while reading.
+        if !matches!(self.screen, Screen::Reader(_)) {
+            self.textures.clear();
+        }
+        if !matches!(self.screen, Screen::Home) {
+            self.error_bar(root);
+        }
 
         match &mut self.screen {
             Screen::Home => self.home_ui(root),
@@ -269,8 +418,8 @@ impl ReaderApp {
             let command = i.modifiers.command;
             (
                 command && i.key_pressed(Key::O),
-                command && i.key_pressed(Key::B),
-                command && i.key_pressed(Key::Comma),
+                command && first_press(&i.events, Key::B),
+                command && first_press(&i.events, Key::Comma),
             )
         });
 
@@ -302,7 +451,7 @@ impl ReaderApp {
             return;
         };
         let rect = ctx.content_rect();
-        let margin = 5.0;
+        let margin = f32::from(RESIZE_MARGIN);
         let left = pos.x <= rect.left() + margin;
         let right = pos.x >= rect.right() - margin;
         let top = pos.y <= rect.top() + margin;
@@ -928,9 +1077,14 @@ impl ReaderApp {
             }
         }
 
+        let prefs = LayoutPrefs::of(&self.state);
+        if let Screen::Reader(reader) = &mut self.screen {
+            reader.follow_preferences(prefs);
+        }
+
         let (show_toc, toc, current) = match &self.screen {
-            Screen::Reader(reader) => (reader.show_toc, reader.book.toc.clone(), reader.chapter),
-            _ => (false, Vec::new(), 0),
+            Screen::Reader(reader) => (reader.show_toc, reader.toc.clone(), reader.chapter),
+            _ => (false, Arc::default(), 0),
         };
 
         if show_toc {
@@ -940,7 +1094,7 @@ impl ReaderApp {
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.add_space(12.0);
-                    if let Some(texture) = self.texture_for(&ctx, "cover:__") {
+                    if let Some(texture) = self.texture_for(&ctx, COVER_KEY) {
                         ui.add(
                             Image::new(&texture)
                                 .max_size(Vec2::new(ui.available_width() - 16.0, 260.0)),
@@ -950,7 +1104,7 @@ impl ReaderApp {
                     ui.label(muted_label("CONTENTS"));
                     ui.add_space(8.0);
                     ScrollArea::vertical().id_salt("toc").show(ui, |ui| {
-                        for node in &toc {
+                        for node in toc.iter() {
                             toc_node(ui, node, 0, current, &mut toc_jump);
                         }
                     });
@@ -1006,8 +1160,17 @@ impl ReaderApp {
                 });
             });
 
+        // Keep the scrollbar clear of the window's resize edge.
+        let edge = if cfg!(target_os = "macos") {
+            0
+        } else {
+            RESIZE_MARGIN
+        };
         let drawn: Vec<LinkAction> = egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(theme::BLACK))
+            .frame(Frame::NONE.fill(theme::BLACK).inner_margin(Margin {
+                right: edge,
+                ..Margin::ZERO
+            }))
             .show(ui, |ui| {
                 let (chapter_index, restore, pending_offset, base) = match &mut self.screen {
                     Screen::Reader(reader) => {
@@ -1036,9 +1199,9 @@ impl ReaderApp {
                             .book
                             .chapters
                             .get(chapter_index)
-                            .map(|c| parse_blocks(&c.html))
+                            .map(|c| Arc::new(parse_blocks(&c.html)))
                             .unwrap_or_default(),
-                        _ => Vec::new(),
+                        _ => Arc::default(),
                     })
                     .clone();
 
@@ -1079,55 +1242,37 @@ impl ReaderApp {
                     let _ = open::that_detached(url);
                 }
                 LinkAction::Internal(target) => {
-                    if let Screen::Reader(reader) = &mut self.screen {
-                        let base = reader
-                            .book
-                            .chapters
-                            .get(reader.chapter)
-                            .map(|c| c.base.clone())
-                            .unwrap_or_default();
-                        if let Some(index) = find_chapter(&reader.book, &base, &target) {
-                            let key = reader.book.path.to_string_lossy().to_string();
-                            let pos = Position {
-                                chapter: reader.chapter,
-                                fraction: reader.fraction,
-                            };
-                            self.state.positions.insert(key, pos);
-                            reader.chapter = index;
-                            reader.restore = Some(0.0);
+                    let index = match &self.screen {
+                        Screen::Reader(reader) => {
+                            let base = reader
+                                .book
+                                .chapters
+                                .get(reader.chapter)
+                                .map(|c| c.base.as_str())
+                                .unwrap_or_default();
+                            find_chapter(&reader.book, base, &target)
                         }
+                        _ => None,
+                    };
+                    if let Some(index) = index {
+                        self.change_chapter(index);
                     }
                 }
             }
         }
 
         if let Some(jump) = toc_jump
-            && let Screen::Reader(reader) = &mut self.screen
-            && jump < reader.book.chapters.len()
+            && jump < chapters
         {
-            let key = reader.book.path.to_string_lossy().to_string();
-            let pos = Position {
-                chapter: reader.chapter,
-                fraction: reader.fraction,
-            };
-            self.state.positions.insert(key, pos);
-            reader.chapter = jump;
-            reader.restore = Some(0.0);
+            self.change_chapter(jump);
         }
         if chapter_delta != 0
-            && let Screen::Reader(reader) = &mut self.screen
+            && let Screen::Reader(reader) = &self.screen
         {
             let max = reader.book.chapters.len().saturating_sub(1);
             let next = (reader.chapter as i64 + chapter_delta).clamp(0, max as i64) as usize;
             if next != reader.chapter {
-                let key = reader.book.path.to_string_lossy().to_string();
-                let pos = Position {
-                    chapter: reader.chapter,
-                    fraction: reader.fraction,
-                };
-                self.state.positions.insert(key, pos);
-                reader.chapter = next;
-                reader.restore = Some(0.0);
+                self.change_chapter(next);
             }
         }
     }
@@ -1993,4 +2138,107 @@ pub fn window_icon() -> Option<Arc<egui::IconData>> {
         width: size[0] as u32,
         height: size[1] as u32,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_images_are_limited_by_width() {
+        assert_eq!(texture_size(3200, 1000, 16384), (1600, 500));
+    }
+
+    #[test]
+    fn tall_images_are_limited_by_height() {
+        assert_eq!(texture_size(1600, 32768, 16384), (400, 8192));
+        assert_eq!(texture_size(800, 8000, 2048), (205, 2048));
+    }
+
+    #[test]
+    fn small_images_keep_their_size() {
+        assert_eq!(texture_size(1, 1, 16384), (1, 1));
+        assert_eq!(texture_size(1600, 8192, 16384), (1600, 8192));
+    }
+
+    #[test]
+    fn extreme_shapes_never_reach_zero() {
+        assert_eq!(texture_size(1, 100_000, 16384), (1, 8192));
+        assert_eq!(texture_size(100_000, 1, 16384), (1600, 1));
+        assert_eq!(texture_size(0, 0, 0), (1, 1));
+    }
+
+    #[test]
+    fn relative_book_paths_become_absolute() {
+        let path = absolute_path(PathBuf::from("book.epub"));
+        assert!(path.is_absolute());
+        assert!(path.ends_with("book.epub"));
+        assert_eq!(absolute_path(path.clone()), path);
+        // An empty path cannot be made absolute, so it is kept as given.
+        assert_eq!(absolute_path(PathBuf::new()), PathBuf::new());
+    }
+
+    #[test]
+    fn saved_fractions_are_made_safe() {
+        assert_eq!(sanitise_fraction(0.25), 0.25);
+        assert_eq!(sanitise_fraction(7.0), 1.0);
+        assert_eq!(sanitise_fraction(-1.0), 0.0);
+        assert_eq!(sanitise_fraction(f32::NAN), 0.0);
+        assert_eq!(sanitise_fraction(f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn key_repeats_are_ignored() {
+        let event = |repeat| egui::Event::Key {
+            key: Key::B,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        assert!(first_press(&[event(false)], Key::B));
+        assert!(!first_press(&[event(true)], Key::B));
+        assert!(!first_press(&[event(false)], Key::Comma));
+    }
+
+    #[test]
+    fn changed_preferences_restore_the_reading_place() {
+        let mut state = State::default();
+        let mut reader = ReaderState {
+            book: Book {
+                title: String::new(),
+                author: None,
+                format: crate::book::Format::Epub,
+                path: PathBuf::new(),
+                chapters: Vec::new(),
+                toc: Vec::new(),
+                chapter_paths: Vec::new(),
+                assets: HashMap::new(),
+            },
+            chapter: 0,
+            show_toc: false,
+            fraction: 0.4,
+            restore: None,
+            pending_offset: None,
+            toc: Arc::default(),
+            prefs: LayoutPrefs::of(&state),
+        };
+        reader.follow_preferences(LayoutPrefs::of(&state));
+        assert_eq!(reader.restore, None);
+
+        state.font_size += 1.0;
+        reader.follow_preferences(LayoutPrefs::of(&state));
+        assert_eq!(reader.restore, Some(0.4));
+
+        // A restore already waiting, such as a new chapter's, is kept.
+        reader.restore = Some(0.0);
+        state.line_height += 0.05;
+        reader.follow_preferences(LayoutPrefs::of(&state));
+        assert_eq!(reader.restore, Some(0.0));
+
+        reader.restore = None;
+        state.column_width += 20.0;
+        reader.follow_preferences(LayoutPrefs::of(&state));
+        assert_eq!(reader.restore, Some(0.4));
+    }
 }

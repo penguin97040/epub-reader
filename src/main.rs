@@ -1,13 +1,15 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use epub_reader::ui;
 
 fn main() -> eframe::Result {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `args_os`, because a file name need not be valid Unicode.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
 
-    if args.first().map(String::as_str) == Some("--dump") {
+    if args.first().is_some_and(|arg| arg == "--dump") {
         return dump(args.get(1).map(PathBuf::from));
     }
 
