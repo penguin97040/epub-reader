@@ -16,7 +16,7 @@ use egui::{
 };
 
 use crate::book::{Book, TocNode};
-use crate::render::{Align as HtmlAlign, Block, Inline, parse_blocks};
+use crate::render::{Align as HtmlAlign, Block, Inline, SpanStyle, parse_blocks};
 use crate::state::{Position, State, Typeface};
 use crate::theme;
 
@@ -1462,8 +1462,9 @@ impl ReaderApp {
                     });
                     ui.add_space(8.0);
                     ScrollArea::vertical().id_salt("toc").show(ui, |ui| {
+                        let mut current = Some(current);
                         for node in toc.iter() {
-                            toc_node(ui, node, 0, current, &mut toc_jump);
+                            toc_node(ui, node, 0, &mut current, &mut toc_jump);
                         }
                     });
                 });
@@ -1661,13 +1662,22 @@ fn find_chapter(book: &Book, base: &str, target: &str) -> Option<usize> {
         })
 }
 
-fn toc_node(ui: &mut Ui, node: &TocNode, depth: usize, current: usize, jump: &mut Option<usize>) {
+/// Draw a contents entry and those inside it. `current` is the chapter being
+/// read, until the first entry that points into it has been marked.
+fn toc_node(
+    ui: &mut Ui,
+    node: &TocNode,
+    depth: usize,
+    current: &mut Option<usize>,
+    jump: &mut Option<usize>,
+) {
     const MIN_LABEL_WIDTH: f32 = 60.0;
     let label = shorten(&node.label, MAX_TOC_LABEL);
     ui.horizontal(|ui| {
         let deepest = (ui.available_width() - MIN_LABEL_WIDTH).max(8.0);
         ui.add_space((8.0 + depth as f32 * 16.0).min(deepest));
-        let colour = if node.chapter == current {
+        let colour = if *current == Some(node.chapter) {
+            *current = None;
             theme::BEAK
         } else {
             theme::MUTED
@@ -2221,6 +2231,8 @@ fn body_text(ui: &mut Ui, text: &str) {
 const MIN_TEXT_WIDTH: f32 = 40.0;
 /// Narrowest marker column in a list.
 const MARKER_WIDTH: f32 = 28.0;
+/// Space after a paragraph.
+const PARAGRAPH_GAP: f32 = 10.0;
 /// Space between table columns, and between table rows.
 const TABLE_GAP: Vec2 = Vec2::new(16.0, 8.0);
 /// Text beyond this many characters does not widen a table column further.
@@ -2228,6 +2240,26 @@ const MAX_COLUMN_WEIGHT: usize = 60;
 
 /// Character range of a link in a laid-out text, and its target.
 type LinkRange<'a> = (Range<usize>, &'a str);
+
+/// Size of superscript and subscript text, next to the text around it.
+const SCRIPT_SCALE: f32 = 0.7;
+/// How far superscript is raised and subscript lowered, in multiples of the
+/// surrounding font size.
+const SUPERSCRIPT_RAISE: f32 = 0.35;
+const SUBSCRIPT_DROP: f32 = 0.15;
+/// Where lines are drawn, in multiples of the font size: an underline below the
+/// baseline, and a strikethrough above it.
+const UNDERLINE_DROP: f32 = 0.14;
+const STRIKE_RAISE: f32 = 0.27;
+
+/// Lines to draw along part of a laid-out text. egui places its own by the
+/// height of the whole line, which is too low when lines are spaced out.
+struct TextLines {
+    chars: Range<usize>,
+    font_size: f32,
+    underline: Option<egui::Color32>,
+    strike: bool,
+}
 
 /// Part of an inline run: text to lay out, or an image drawn as a block.
 #[derive(Debug)]
@@ -2277,19 +2309,16 @@ fn safe_font_size(size: f32) -> f32 {
 
 /// egui drops leading space from every row that is not plainly left-aligned.
 /// An invisible character in front of the space makes it count as text.
-fn keep_first_indent(job: &mut egui::text::LayoutJob, links: &mut [LinkRange<'_>]) {
+/// Returns how many characters were put in front.
+fn keep_first_indent(job: &mut egui::text::LayoutJob) -> usize {
     const WORD_JOINER: char = '\u{2060}';
     let Some(first) = job.sections.first() else {
-        return;
+        return 0;
     };
     if first.leading_space == 0.0 {
-        return;
+        return 0;
     }
-    let format = egui::text::TextFormat {
-        underline: Stroke::NONE,
-        strikethrough: Stroke::NONE,
-        ..first.format.clone()
-    };
+    let format = first.format.clone();
     let len = WORD_JOINER.len_utf8();
     job.text.insert(0, WORD_JOINER);
     for section in &mut job.sections {
@@ -2304,9 +2333,133 @@ fn keep_first_indent(job: &mut egui::text::LayoutJob, links: &mut [LinkRange<'_>
             format,
         },
     );
-    for (range, _) in links {
-        range.start += 1;
-        range.end += 1;
+    1
+}
+
+/// Split off the space in front of a run. The converter puts the space between
+/// two runs at the start of the second, so it gets only the code font, lines,
+/// link and position that the run before has too.
+fn split_space<'a>(
+    text: &'a str,
+    style: SpanStyle,
+    href: Option<&'a str>,
+    previous: Option<&Inline>,
+) -> [(&'a str, SpanStyle, Option<&'a str>); 2] {
+    let rest = text.trim_start_matches(' ');
+    let (space, rest) = text.split_at(text.len() - rest.len());
+    let (before, href_before) = match previous {
+        Some(Inline::Text { style, href, .. }) => (*style, href.as_deref()),
+        _ => (SpanStyle::default(), None),
+    };
+    let space_style = SpanStyle {
+        code: style.code && before.code,
+        underline: style.underline && before.underline,
+        strike: style.strike && before.strike,
+        superscript: style.superscript && before.superscript,
+        subscript: style.subscript && before.subscript,
+        ..style
+    };
+    let space_href = href.filter(|_| href == href_before);
+    if space_style == style && space_href == href {
+        [(text, style, href), ("", style, None)]
+    } else {
+        [(space, space_style, space_href), (rest, style, href)]
+    }
+}
+
+/// Line height and alignment that put superscript or subscript text at the
+/// right height in a line of `parent` text. egui centres text in its own line
+/// height, so that decides where the baseline falls. Never taller than the
+/// line itself.
+fn script_line(
+    ctx: &Context,
+    parent: &FontId,
+    script: &FontId,
+    parent_line: f32,
+    superscript: bool,
+) -> (f32, Align) {
+    let metrics = |font: &FontId| {
+        let galley = ctx.fonts_mut(|f| f.layout_no_wrap("x".to_owned(), font.clone(), theme::TEXT));
+        let glyph = galley.rows.first().and_then(|row| row.glyphs.first());
+        glyph.map_or((font.size, font.size), |g| (g.font_ascent, g.font_height))
+    };
+    let (parent_ascent, parent_height) = metrics(parent);
+    let (ascent, height) = metrics(script);
+    let baseline = parent_ascent + 0.5 * (parent_line - parent_height);
+    let (line, valign) = if superscript {
+        let target = baseline - SUPERSCRIPT_RAISE * parent.size;
+        (height + 2.0 * (target - ascent), Align::TOP)
+    } else {
+        let target = baseline + SUBSCRIPT_DROP * parent.size;
+        (
+            2.0 * (ascent + parent_line - target) - height,
+            Align::BOTTOM,
+        )
+    };
+    (line.min(parent_line).max(1.0), valign)
+}
+
+/// Draw underlines and strikethroughs next to the glyphs they belong to.
+fn paint_text_lines(ui: &Ui, galley: &egui::Galley, lines: &[TextLines], origin: Pos2) {
+    let clip = ui.clip_rect();
+    let paint = |left: f32, right: f32, mut y: f32, colour| {
+        let stroke = Stroke::new(1.0, colour);
+        stroke.round_center_to_pixel(ui.pixels_per_point(), &mut y);
+        ui.painter().hline(left..=right, y, stroke);
+    };
+    // Both are in reading order, so one pass over each is enough.
+    let mut lines = lines.iter().peekable();
+    let mut index = 0;
+    for row in &galley.rows {
+        let start = origin + row.pos.to_vec2();
+        let visible = start.y <= clip.bottom() && start.y + row.size.y >= clip.top();
+        // The line being drawn along this row: left, right, height and colour.
+        let mut open: [Option<(f32, f32, f32, egui::Color32)>; 2] = [None, None];
+        for (i, glyph) in row.glyphs.iter().enumerate() {
+            while lines.next_if(|line| line.chars.end <= index + i).is_some() {}
+            let line = lines
+                .peek()
+                .filter(|line| line.chars.contains(&(index + i)));
+            let wanted = |line: &&TextLines| {
+                let baseline = start.y + glyph.pos.y;
+                [
+                    line.underline
+                        .map(|colour| (baseline + UNDERLINE_DROP * line.font_size, colour)),
+                    line.strike
+                        .then_some((baseline - STRIKE_RAISE * line.font_size, theme::TEXT)),
+                ]
+            };
+            let wanted = line.map_or([None, None], wanted);
+            for (open, wanted) in open.iter_mut().zip(wanted) {
+                let blank = glyph.chr.is_whitespace();
+                let left = start.x + glyph.pos.x;
+                let right = start.x + glyph.max_x();
+                match (open.as_mut(), wanted) {
+                    (Some(line), Some((y, colour))) if line.2 == y && line.3 == colour => {
+                        // A space only counts once more text follows it.
+                        if !blank {
+                            line.1 = right;
+                        }
+                    }
+                    _ => {
+                        if let Some((left, right, y, colour)) = open.take()
+                            && visible
+                        {
+                            paint(left, right, y, colour);
+                        }
+                        *open = wanted
+                            .filter(|_| !blank)
+                            .map(|(y, colour)| (left, right, y, colour));
+                    }
+                }
+            }
+        }
+        if visible {
+            for (left, right, y, colour) in open.into_iter().flatten() {
+                paint(left, right, y, colour);
+            }
+        }
+        index += row.char_count_including_newline().0;
     }
 }
 
@@ -2549,7 +2702,7 @@ impl DrawView<'_> {
             } => {
                 let first_indent = first_indent_em * self.app.state.font_size;
                 self.paragraph(inlines, *align, first_indent, 1.0, false);
-                self.ui.add_space(10.0);
+                self.ui.add_space(PARAGRAPH_GAP);
             }
             Block::List {
                 ordered,
@@ -2594,11 +2747,14 @@ impl DrawView<'_> {
                             let pos = Pos2::new(rect.right() - marker.size().x, rect.top());
                             ui.painter().galley(pos, marker.clone(), theme::MUTED);
                         } else {
+                            let line = font_size * line_height;
                             let (rect, _) = ui
-                                .allocate_exact_size(Vec2::new(MARKER_WIDTH, 20.0), Sense::hover());
+                                .allocate_exact_size(Vec2::new(MARKER_WIDTH, line), Sense::hover());
+                            // Level with the middle of the small letters.
+                            let middle = rect.top() + line * 0.5 + font_size * 0.05;
                             ui.painter().rect_filled(
                                 Rect::from_center_size(
-                                    Pos2::new(rect.left() + 5.0, rect.top() + 10.0),
+                                    Pos2::new(rect.left() + 5.0, middle),
                                     Vec2::splat(4.0),
                                 ),
                                 CornerRadius::ZERO,
@@ -2635,7 +2791,7 @@ impl DrawView<'_> {
                 let depth = self.depth;
                 let mut inner_actions = Vec::new();
                 let ui = &mut *self.ui;
-                ui.horizontal_top(|ui| {
+                let row = ui.horizontal_top(|ui| {
                     ui.add_space(indent + 20.0);
                     ui.vertical(|ui| {
                         let mut view = DrawView {
@@ -2652,7 +2808,12 @@ impl DrawView<'_> {
                         inner_actions = view.actions;
                     });
                 });
-                let bottom = self.ui.cursor().min.y;
+                // Stop level with the text, not after the last paragraph's gap.
+                let gap = match inner.last() {
+                    Some(Block::Paragraph { .. }) => PARAGRAPH_GAP,
+                    _ => 0.0,
+                };
+                let bottom = (row.response.rect.bottom() - gap).max(top);
                 let x = self.ui.min_rect().left() + indent + 10.0;
                 self.ui
                     .painter()
@@ -2834,55 +2995,89 @@ impl DrawView<'_> {
         job.break_on_newline = true;
 
         let mut link_ranges: Vec<LinkRange<'_>> = Vec::new();
+        let mut text_lines: Vec<TextLines> = Vec::new();
         let mut char_count = 0;
+        // Superscript and subscript go by the size of the text they follow.
+        let mut parent_size = inlines
+            .iter()
+            .find_map(|inline| match inline {
+                Inline::Text { style, .. } if !style.superscript && !style.subscript => {
+                    Some(safe_font_size(font_size * style.scale))
+                }
+                _ => None,
+            })
+            .unwrap_or(font_size);
+        let mut previous: Option<&Inline> = None;
         for inline in inlines {
+            let previous = previous.replace(inline);
             match inline {
                 Inline::Text { text, style, href } => {
-                    let start = job.text.len();
-                    let text = if start == 0 { text.trim_start() } else { text };
-                    if text.is_empty() {
-                        continue;
-                    }
-                    job.text.push_str(text);
-                    let end = job.text.len();
-                    let mut size = safe_font_size(font_size * style.scale);
-                    if style.superscript || style.subscript {
-                        size *= 0.7;
-                    }
-                    let family = if style.code {
-                        FontFamily::Name(theme::FONT_MONO.into())
+                    let text = if job.text.is_empty() {
+                        text.trim_start()
                     } else {
-                        theme::reading_family(self.app.state.typeface, heading, style.bold)
+                        text
                     };
-                    let underline = if href.is_some() {
-                        Stroke::new(1.0, theme::MUTED)
-                    } else if style.underline {
-                        Stroke::new(1.0, theme::TEXT)
-                    } else {
-                        Stroke::NONE
-                    };
-                    let format = egui::text::TextFormat {
-                        font_id: FontId::new(size, family),
-                        color: theme::TEXT,
-                        italics: style.italic,
-                        underline,
-                        strikethrough: if style.strike {
-                            Stroke::new(1.0, theme::TEXT)
+                    let size = safe_font_size(font_size * style.scale);
+                    if !style.superscript && !style.subscript {
+                        parent_size = size;
+                    }
+                    for (text, style, href) in split_space(text, *style, href.as_deref(), previous)
+                    {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let start = job.text.len();
+                        job.text.push_str(text);
+                        let family = if style.code {
+                            FontFamily::Name(theme::FONT_MONO.into())
                         } else {
-                            Stroke::NONE
-                        },
-                        line_height: Some(size * line_height),
-                        ..Default::default()
-                    };
-                    job.sections.push(egui::text::LayoutSection {
-                        leading_space: if start == 0 { first_indent } else { 0.0 },
-                        byte_range: egui::text::ByteIndex(start)..egui::text::ByteIndex(end),
-                        format,
-                    });
-                    let char_start = char_count;
-                    char_count += text.chars().count();
-                    if let Some(href) = href {
-                        link_ranges.push((char_start..char_count, href.as_str()));
+                            theme::reading_family(self.app.state.typeface, heading, style.bold)
+                        };
+                        let mut font_id = FontId::new(size, family);
+                        let mut line = size * line_height;
+                        let mut valign = Align::BOTTOM;
+                        if style.superscript || style.subscript {
+                            let parent = FontId::new(parent_size, font_id.family.clone());
+                            font_id.size *= SCRIPT_SCALE;
+                            (line, valign) = script_line(
+                                self.ui.ctx(),
+                                &parent,
+                                &font_id,
+                                parent_size * line_height,
+                                style.superscript,
+                            );
+                        }
+                        let chars = char_count..char_count + text.chars().count();
+                        char_count = chars.end;
+                        let underline = if href.is_some() {
+                            Some(theme::MUTED)
+                        } else {
+                            style.underline.then_some(theme::TEXT)
+                        };
+                        if underline.is_some() || style.strike {
+                            text_lines.push(TextLines {
+                                chars: chars.clone(),
+                                font_size: font_id.size,
+                                underline,
+                                strike: style.strike,
+                            });
+                        }
+                        if let Some(href) = href {
+                            link_ranges.push((chars, href));
+                        }
+                        job.sections.push(egui::text::LayoutSection {
+                            leading_space: if start == 0 { first_indent } else { 0.0 },
+                            byte_range: egui::text::ByteIndex(start)
+                                ..egui::text::ByteIndex(job.text.len()),
+                            format: egui::text::TextFormat {
+                                font_id,
+                                color: theme::TEXT,
+                                italics: style.italic,
+                                line_height: Some(line),
+                                valign,
+                                ..Default::default()
+                            },
+                        });
                     }
                 }
                 Inline::Break => {
@@ -2925,7 +3120,12 @@ impl DrawView<'_> {
             return;
         }
         if align != HtmlAlign::Left {
-            keep_first_indent(&mut job, &mut link_ranges);
+            let added = keep_first_indent(&mut job);
+            let links = link_ranges.iter_mut().map(|(range, _)| range);
+            for range in links.chain(text_lines.iter_mut().map(|line| &mut line.chars)) {
+                range.start += added;
+                range.end += added;
+            }
         }
         let width = self.text_width();
         job.wrap.max_width = width;
@@ -2952,6 +3152,7 @@ impl DrawView<'_> {
             self.ui
                 .painter()
                 .galley(origin, galley.clone(), theme::TEXT);
+            paint_text_lines(self.ui, &galley, &text_lines, origin);
         }
 
         let link_under = |pos: Pos2| link_at(&galley, &link_ranges, pos - origin.to_vec2());
@@ -3148,7 +3349,6 @@ mod tests {
 #[cfg(test)]
 mod painter_tests {
     use super::*;
-    use crate::render::SpanStyle;
 
     const WIDTH: f32 = 400.0;
 
@@ -3699,7 +3899,7 @@ mod painter_tests {
             let mut width = 0.0;
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_max_width(TOC_WIDTH);
-                toc_node(ui, &node, 0, 1, &mut None);
+                toc_node(ui, &node, 0, &mut Some(1), &mut None);
                 width = ui.min_rect().width();
             });
             output.textures_delta.clear();
@@ -4014,5 +4214,239 @@ mod painter_tests {
             }
             assert_eq!(has_text(&drawn, "https://example.com/x"), shown);
         }
+    }
+
+    fn styled(text: &str, style: SpanStyle) -> Inline {
+        Inline::Text {
+            text: text.to_owned(),
+            style,
+            href: None,
+        }
+    }
+
+    /// Baseline of the first painted `chr`, and its row's height.
+    fn baseline(drawn: &Drawn, chr: char) -> (f32, f32) {
+        for (pos, galley) in painted(drawn) {
+            for row in &galley.rows {
+                if let Some(glyph) = row.glyphs.iter().find(|g| g.chr == chr) {
+                    return (pos.y + row.pos.y + glyph.pos.y, row.size.y);
+                }
+            }
+        }
+        panic!("{chr:?} was not painted");
+    }
+
+    /// Every straight line painted in a frame.
+    fn painted_lines(drawn: &Drawn) -> Vec<([Pos2; 2], Stroke)> {
+        drawn
+            .output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::LineSegment { points, stroke } => Some((*points, *stroke)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn superscript_is_raised_and_subscript_lowered() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let sup = SpanStyle {
+            superscript: true,
+            ..Default::default()
+        };
+        let sub = SpanStyle {
+            subscript: true,
+            ..Default::default()
+        };
+        let small = SpanStyle { scale: 0.8, ..sup };
+        let plain = [para(vec![text("x")], HtmlAlign::Left)];
+        let blocks = [para(
+            vec![
+                text("x"),
+                styled("1", sup),
+                styled("2", sub),
+                styled("3", small),
+            ],
+            HtmlAlign::Left,
+        )];
+        for typeface in [Typeface::Sans, Typeface::Serif] {
+            for size in [12.0, 17.0, 28.0, 40.0] {
+                for line_height in [1.0, 1.2, 1.6, 2.2] {
+                    app.state.typeface = typeface;
+                    app.state.font_size = size;
+                    app.state.line_height = line_height;
+                    let (_, plain_height) = baseline(&frame(&ctx, &mut app, &plain, vec![]), 'x');
+                    let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+                    let (normal, height) = baseline(&drawn, 'x');
+                    assert_eq!(height, plain_height);
+                    for (chr, raise) in [
+                        ('1', SUPERSCRIPT_RAISE),
+                        ('2', -SUBSCRIPT_DROP),
+                        ('3', SUPERSCRIPT_RAISE),
+                    ] {
+                        let raised = normal - baseline(&drawn, chr).0;
+                        assert!(
+                            (raised - raise * size).abs() <= 2.0,
+                            "{chr} at {size} is raised by {raised}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lines_are_drawn_beside_their_own_text() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let strike = SpanStyle {
+            strike: true,
+            ..Default::default()
+        };
+        // The justified row makes room for the first indent with an extra
+        // character, which must not shift the lines.
+        for align in [HtmlAlign::Left, HtmlAlign::Center, HtmlAlign::Justify] {
+            let blocks = [Block::Paragraph {
+                inlines: vec![
+                    text("a"),
+                    link(" L words M", "x"),
+                    styled(" S", strike),
+                    text(" end"),
+                ],
+                align,
+                first_indent_em: 1.0,
+            }];
+            for line_height in [1.0, 1.6, 2.2] {
+                app.state.line_height = line_height;
+                let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+                let lines = painted_lines(&drawn);
+                assert_eq!(lines.len(), 2, "{lines:?}");
+                let (text_baseline, _) = baseline(&drawn, 'L');
+
+                let ([start, end], stroke) = lines[0];
+                assert_eq!(stroke.color, theme::MUTED);
+                assert!((1.0..5.0).contains(&(start.y - text_baseline)));
+                // From the first word to the last, without the space in front.
+                assert!((start.x - glyph_rect(&drawn, 'L').left()).abs() < 1.0);
+                assert!((end.x - glyph_rect(&drawn, 'M').right()).abs() < 1.0);
+
+                let ([start, end], stroke) = lines[1];
+                assert_eq!(stroke.color, theme::TEXT);
+                assert!((2.0..8.0).contains(&(text_baseline - start.y)));
+                assert!((start.x - glyph_rect(&drawn, 'S').left()).abs() < 1.0);
+                assert!((end.x - glyph_rect(&drawn, 'S').right()).abs() < 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrapped_link_is_underlined_on_every_row() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let words = "several plain words to wrap ".repeat(8);
+        let blocks = [para(vec![link(&words, "x")], HtmlAlign::Left)];
+        let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+        let (_, galley) = painted(&drawn).remove(0);
+        assert!(galley.rows.len() > 3);
+        assert_eq!(painted_lines(&drawn).len(), galley.rows.len());
+    }
+
+    #[test]
+    fn the_space_before_a_run_belongs_to_the_text_around_it() {
+        let code = SpanStyle {
+            code: true,
+            ..Default::default()
+        };
+        let plain = SpanStyle::default();
+        let split = |previous: &Inline, href| split_space(" b", code, href, Some(previous));
+        assert_eq!(
+            split(&text("a"), None),
+            [(" ", plain, None), ("b", code, None)]
+        );
+        assert_eq!(split(&styled("a", code), None)[0], (" b", code, None));
+        assert_eq!(
+            split_space(" b", plain, Some("x"), Some(&link("a", "y")))[0],
+            (" ", plain, None)
+        );
+        assert_eq!(
+            split_space(" b", plain, Some("x"), Some(&link("a", "x")))[0],
+            (" b", plain, Some("x"))
+        );
+    }
+
+    #[test]
+    fn only_the_first_entry_for_a_chapter_is_current() {
+        let entry = |label: &str, chapter, children| TocNode {
+            label: label.to_owned(),
+            chapter,
+            children,
+        };
+        let nodes = [
+            entry("one", 0, vec![entry("in one", 0, vec![])]),
+            entry("two", 1, vec![entry("in two", 1, vec![])]),
+            entry("also two", 1, vec![]),
+        ];
+        let ctx = context();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut current = Some(1);
+            for node in &nodes {
+                toc_node(ui, node, 0, &mut current, &mut None);
+            }
+        });
+        output.textures_delta.clear();
+        let marked: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) => Some(&shape.galley.job),
+                _ => None,
+            })
+            .filter(|job| job.sections[0].format.color == theme::BEAK)
+            .map(|job| job.text.clone())
+            .collect();
+        assert_eq!(marked, ["two"]);
+    }
+
+    #[test]
+    fn bullets_are_level_with_their_text() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let blocks = [Block::List {
+            ordered: false,
+            start: 1,
+            items: vec![vec![para(vec![text("x")], HtmlAlign::Left)]],
+        }];
+        for (size, line_height) in [(12.0, 1.2), (17.0, 1.6), (40.0, 2.2)] {
+            app.state.font_size = size;
+            app.state.line_height = line_height;
+            let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+            let bullet = drawn
+                .output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(shape) if shape.rect.width() == 4.0 => Some(shape.rect),
+                    _ => None,
+                })
+                .unwrap();
+            let raise = baseline(&drawn, 'x').0 - bullet.center().y;
+            assert!((raise - size * 0.27).abs() < 2.5, "{raise} at {size}");
+        }
+    }
+
+    #[test]
+    fn a_quote_bar_ends_with_its_text() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let blocks = [Block::Quote(vec![para(vec![text("x")], HtmlAlign::Left)])];
+        let drawn = frame(&ctx, &mut app, &blocks, vec![]);
+        let ([start, end], _) = painted_lines(&drawn)[0];
+        let (pos, galley) = painted(&drawn).remove(0);
+        assert!((start.y - pos.y).abs() < 1.0);
+        let gap = end.y - (pos.y + galley.size().y);
+        assert!((0.0..5.0).contains(&gap), "{gap}");
     }
 }
