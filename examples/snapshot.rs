@@ -25,12 +25,14 @@ use image::{ImageFormat, Rgb, RgbImage};
 const USAGE: &str = "usage: snapshot --out <file.png> --config-dir <dir> \
 [--size <W>x<H>] [--scale <pixels per point>] [--book <file>] [--typeface sans|serif] \
 [--screen home|reader|about] [--contents] [--settings] [--chapter <n>] \
-[--scroll <0..1>] [--link <href>] [--frames <n>] [--tab <times>]";
+[--scroll <0..1>] [--link <href>] [--frames <n>] [--settle] [--tab <times>]";
 
 /// Longest side of the picture, and of any texture, in pixels.
 const MAX_SIDE: usize = 8192;
 /// Seconds between frames: long enough for fades to finish within a few.
 const FRAME_TIME: f64 = 0.1;
+/// Most further frames drawn while waiting for the app to come to rest.
+const MAX_SETTLE_FRAMES: usize = 10_000;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
@@ -55,6 +57,9 @@ struct Options {
     /// A link to another place in the book, followed before drawing.
     link: Option<String>,
     frames: usize,
+    /// Whether to go on until the app asks for no more frames, such as when it
+    /// has measured a long chapter.
+    settle: bool,
     /// How many times to press Tab, once the frames above are drawn.
     tabs: usize,
 }
@@ -87,6 +92,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Options, St
     let mut scroll = None;
     let mut link = None;
     let mut frames = 6;
+    let mut settle = false;
     let mut tabs = 0;
 
     while let Some(arg) = args.next() {
@@ -98,6 +104,10 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Options, St
             }
             "--settings" => {
                 settings = true;
+                continue;
+            }
+            "--settle" => {
+                settle = true;
                 continue;
             }
             "--out" | "--config-dir" | "--size" | "--scale" | "--book" | "--typeface"
@@ -192,6 +202,7 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Options, St
         scroll,
         link,
         frames,
+        settle,
         tabs,
     })
 }
@@ -223,14 +234,20 @@ fn run(options: &Options) -> Result<String, String> {
     let mut canvas = Canvas::new(pixels.x as u32, pixels.y as u32);
     // One press each frame, then two frames for any scrolling.
     let frames = options.frames + options.tabs + if options.tabs > 0 { 2 } else { 0 };
-    for frame in 1..=frames {
+    for frame in 1.. {
         let mut output = ctx.run_ui(input(&ctx, options, frame), |ui| app.draw_frame(ui));
         for (id, deltas) in output.textures_delta.set.drain() {
             for delta in deltas {
                 canvas.update_texture(id, &delta);
             }
         }
-        if frame == frames {
+        let wants_more = output
+            .viewport_output
+            .values()
+            .any(|viewport| viewport.repaint_delay.is_zero());
+        let is_last = frame >= frames
+            && !(options.settle && wants_more && frame < frames + MAX_SETTLE_FRAMES);
+        if is_last {
             let shapes = std::mem::take(&mut output.shapes);
             for primitive in ctx.tessellate(shapes, output.pixels_per_point) {
                 if let Primitive::Mesh(mesh) = &primitive.primitive {
@@ -241,6 +258,9 @@ fn run(options: &Options) -> Result<String, String> {
         // Textures are freed only once the frame that may use them is drawn.
         for id in output.textures_delta.free.drain() {
             canvas.textures.remove(&id);
+        }
+        if is_last {
+            break;
         }
     }
 

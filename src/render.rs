@@ -226,7 +226,39 @@ pub enum Block {
     },
     /// An id that links can point at, in front of the block that carries it.
     Anchor(Arc<str>),
+    /// One piece of a block that is too large to lay out at once. The others
+    /// come right before and after it. Only `split_large` makes these.
+    Piece(Box<Piece>),
 }
+
+#[derive(Debug, Clone)]
+pub struct Piece {
+    pub block: Block,
+    pub seams: Seams,
+}
+
+/// How a piece joins the ones around it, so that together they look like the
+/// whole block.
+#[derive(Debug, Clone, Default)]
+pub struct Seams {
+    /// Whether another piece comes before this one, and after it.
+    pub above: bool,
+    pub below: bool,
+    /// Whether the first list item or table row began in the piece before.
+    pub inside_above: bool,
+    /// Whether the last one goes on in the piece after.
+    pub inside_below: bool,
+    /// The last number of the whole list, which its numbers are aligned for.
+    pub last_number: Option<u64>,
+    /// The whole table's column weights, from the function that `split_large`
+    /// was given.
+    pub columns: Option<Arc<[usize]>>,
+}
+
+/// A row of a table: its cells, and the blocks in each.
+type Row = Vec<Vec<Block>>;
+/// Gives each column of a table its share of the width.
+type ColumnWeights = fn(&[Row]) -> Vec<usize>;
 
 impl Block {
     pub fn is_empty(&self) -> bool {
@@ -240,6 +272,403 @@ impl Block {
             _ => false,
         }
     }
+}
+
+/// A block is laid out whole, so one that is enormous is split into pieces. The
+/// sizes are in bytes of text, plus an allowance for everything else that takes
+/// time to lay out. 16 KiB takes a few milliseconds.
+const PIECE_SIZE: usize = 16 * 1024;
+/// Lists, quotes and tables over this size are split. Their pieces join without
+/// a trace, so it does not matter that an honest index can be larger.
+const LARGE_CONTAINER: usize = 32 * 1024;
+/// Paragraphs, headings and preformatted text over this size are split. The cut
+/// can leave a line of a paragraph short, so this is more than nearly any has:
+/// about ten thousand words. A novel in one paragraph gets a few such lines.
+const LARGE_TEXT: usize = 64 * 1024;
+/// Most cells side by side in a table. Any more go in a row of their own, since
+/// a row is laid out whole. Honest tables have a few dozen at the most.
+const MAX_COLUMNS: usize = 100;
+/// Most header rows kept in one piece with the row after them.
+const MAX_HEADER_ROWS: usize = 50;
+/// What a block, list item or table cell counts for besides its text.
+const BLOCK_SIZE: usize = 60;
+/// What an inline fragment counts for besides its text.
+const INLINE_SIZE: usize = 20;
+
+/// Split the blocks that are too large to lay out at once into pieces, and drop
+/// the ones that show nothing. `column_weights` says how a table shares its
+/// width between its columns, which every piece needs to know.
+pub fn split_large(blocks: Vec<Block>, column_weights: ColumnWeights) -> Vec<Block> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if !block.is_empty() {
+            split_block(block, column_weights, &mut out);
+        }
+    }
+    out
+}
+
+fn split_block(block: Block, column_weights: ColumnWeights, out: &mut Vec<Block>) {
+    let size = block_size(&block);
+    let largest = match block {
+        Block::Paragraph { .. } | Block::Heading { .. } | Block::Pre(_) => LARGE_TEXT,
+        _ => LARGE_CONTAINER,
+    };
+    if size <= largest {
+        out.push(block);
+        return;
+    }
+    let join = |blocks: Vec<Block>, out: &mut Vec<Block>| {
+        let last = blocks.len().saturating_sub(1);
+        out.extend(blocks.into_iter().enumerate().map(|(i, block)| {
+            let seams = Seams {
+                above: i > 0,
+                below: i < last,
+                ..Seams::default()
+            };
+            Block::Piece(Box::new(Piece { block, seams }))
+        }));
+    };
+    match block {
+        Block::Paragraph {
+            inlines,
+            align,
+            first_indent_em,
+        } => {
+            let pieces = split_inlines(inlines).into_iter().enumerate();
+            let piece = |(i, inlines)| Block::Paragraph {
+                inlines,
+                align,
+                first_indent_em: if i == 0 { first_indent_em } else { 0.0 },
+            };
+            join(pieces.map(piece).collect(), out);
+        }
+        Block::Heading {
+            level,
+            inlines,
+            align,
+        } => {
+            let piece = |inlines| Block::Heading {
+                level,
+                inlines,
+                align,
+            };
+            join(split_inlines(inlines).into_iter().map(piece).collect(), out);
+        }
+        Block::Pre(text) => {
+            let mut pieces = Vec::new();
+            let mut rest = text.as_str();
+            while !rest.is_empty() {
+                // The line break itself is dropped, as the next piece starts a
+                // new line anyway.
+                let (piece, after) = cut_text(rest, PIECE_SIZE, '\n');
+                pieces.push(Block::Pre(piece.to_owned()));
+                rest = after.strip_prefix('\n').unwrap_or(after);
+            }
+            join(pieces, out);
+        }
+        Block::Quote(inner) => {
+            let inner = split_large(inner, column_weights);
+            let mut groups = group(inner, block_size);
+            if groups.is_empty() {
+                groups.push(Vec::new());
+            }
+            join(groups.into_iter().map(Block::Quote).collect(), out);
+        }
+        Block::List {
+            ordered,
+            start,
+            items,
+        } => split_list(ordered, start, items, column_weights, out),
+        Block::Table { rows, header_rows } => split_table(rows, header_rows, column_weights, out),
+        block => out.push(block),
+    }
+}
+
+fn split_list(
+    ordered: bool,
+    start: u64,
+    items: Vec<Vec<Block>>,
+    column_weights: ColumnWeights,
+    out: &mut Vec<Block>,
+) {
+    let last_number = start.saturating_add(items.len().saturating_sub(1) as u64);
+    let mut number = start;
+    let mut parts = Vec::new();
+    for item in items {
+        if blocks_size(&item) <= LARGE_CONTAINER {
+            parts.push((number, vec![item], [false, false]));
+        } else {
+            let mut groups = group(split_large(item, column_weights), block_size);
+            if groups.is_empty() {
+                groups.push(Vec::new());
+            }
+            let last = groups.len() - 1;
+            for (i, part) in groups.into_iter().enumerate() {
+                parts.push((number, vec![part], [i > 0, i < last]));
+            }
+        }
+        number = number.saturating_add(1);
+    }
+    let parts = group_parts(parts, |item| blocks_size(item), 1);
+    let last = parts.len().saturating_sub(1);
+    for (i, (start, items, inside)) in parts.into_iter().enumerate() {
+        let block = Block::List {
+            ordered,
+            start,
+            items,
+        };
+        let seams = Seams {
+            above: i > 0,
+            below: i < last,
+            inside_above: inside[0],
+            inside_below: inside[1],
+            last_number: Some(last_number),
+            columns: None,
+        };
+        out.push(Block::Piece(Box::new(Piece { block, seams })));
+    }
+}
+
+fn split_table(
+    rows: Vec<Row>,
+    header_rows: usize,
+    column_weights: ColumnWeights,
+    out: &mut Vec<Block>,
+) {
+    let mut columns = column_weights(&rows);
+    columns.truncate(MAX_COLUMNS);
+    let columns: Arc<[usize]> = columns.into();
+    let mut parts = Vec::new();
+    let mut rows_left = Vec::new();
+    // Rows of the header, counting what a wide one is broken into.
+    let mut header_lines = 0;
+    for (i, row) in rows.into_iter().enumerate() {
+        let mut cells = row.into_iter();
+        loop {
+            rows_left.push(cells.by_ref().take(MAX_COLUMNS).collect::<Row>());
+            if cells.len() == 0 {
+                break;
+            }
+        }
+        if i < header_rows {
+            header_lines += rows_left.len();
+        }
+        for row in rows_left.drain(..) {
+            if row_size(&row) <= LARGE_CONTAINER {
+                parts.push((0, vec![row], [false, false]));
+                continue;
+            }
+            // Each cell goes on below itself.
+            let share = PIECE_SIZE / row.len().max(1);
+            let mut cells: Vec<_> = row
+                .into_iter()
+                .map(|cell| {
+                    let blocks = split_large(cell, column_weights);
+                    group_within(blocks, block_size, share).into_iter()
+                })
+                .collect();
+            let count = cells
+                .iter()
+                .map(|cell| cell.len())
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            for i in 0..count {
+                let row = cells.iter_mut().map(|cell| cell.next().unwrap_or_default());
+                parts.push((0, vec![row.collect()], [i > 0, i + 1 < count]));
+            }
+        }
+    }
+    // The rule under the header is drawn above the first row after it, so they
+    // stay together. A header too large for that goes without.
+    let first = if header_lines < MAX_HEADER_ROWS {
+        header_lines + 1
+    } else {
+        1
+    };
+    let parts = group_parts(parts, |row| row_size(row), first);
+    let last = parts.len().saturating_sub(1);
+    for (i, (_, rows, inside)) in parts.into_iter().enumerate() {
+        let block = Block::Table {
+            rows,
+            header_rows: if i == 0 { header_lines } else { 0 },
+        };
+        let seams = Seams {
+            above: i > 0,
+            below: i < last,
+            inside_above: inside[0],
+            inside_below: inside[1],
+            last_number: None,
+            columns: Some(columns.clone()),
+        };
+        out.push(Block::Piece(Box::new(Piece { block, seams })));
+    }
+}
+
+/// Items or rows that go in one piece: the number of the first, and whether the
+/// first began in the piece before and the last goes on in the one after.
+type Part<T> = (u64, Vec<T>, [bool; 2]);
+
+/// Join parts until each is about `PIECE_SIZE`, but never one that goes on with
+/// another. The first gets at least `min_first` items.
+fn group_parts<T>(
+    parts: Vec<Part<T>>,
+    size_of: impl Fn(&T) -> usize,
+    min_first: usize,
+) -> Vec<Part<T>> {
+    let mut grouped: Vec<Part<T>> = Vec::new();
+    let mut size = 0;
+    for mut part in parts {
+        let added: usize = part.1.iter().map(&size_of).sum();
+        let is_first = grouped.len() == 1;
+        if let Some((_, items, inside)) = grouped.last_mut()
+            && !inside[1]
+            && !part.2[0]
+            && !part.2[1]
+            && (size + added <= PIECE_SIZE || is_first && items.len() < min_first)
+        {
+            items.append(&mut part.1);
+            size += added;
+        } else {
+            grouped.push(part);
+            size = added;
+        }
+    }
+    grouped
+}
+
+fn group(blocks: Vec<Block>, size_of: impl Fn(&Block) -> usize) -> Vec<Vec<Block>> {
+    group_within(blocks, size_of, PIECE_SIZE)
+}
+
+/// Share blocks out between groups of up to `max` in size, or of one block.
+fn group_within(
+    blocks: Vec<Block>,
+    size_of: impl Fn(&Block) -> usize,
+    max: usize,
+) -> Vec<Vec<Block>> {
+    let mut groups: Vec<Vec<Block>> = Vec::new();
+    let mut size = 0;
+    for block in blocks {
+        let added = size_of(&block);
+        match groups.last_mut() {
+            Some(group) if size + added <= max => {
+                group.push(block);
+                size += added;
+            }
+            _ => {
+                groups.push(vec![block]);
+                size = added;
+            }
+        }
+    }
+    groups
+}
+
+/// Cut a run of text into pieces, at line breaks or between words if there are
+/// any near the place.
+fn split_inlines(inlines: Vec<Inline>) -> Vec<Vec<Inline>> {
+    let mut pieces = Vec::new();
+    let mut piece = Vec::new();
+    let mut size = 0;
+    for inline in inlines {
+        if size >= PIECE_SIZE {
+            let is_place = match &inline {
+                Inline::Break | Inline::Image { .. } => true,
+                Inline::Text { text, .. } => text.starts_with(' '),
+            };
+            if is_place || size >= 2 * PIECE_SIZE {
+                pieces.push(std::mem::take(&mut piece));
+                size = 0;
+                // The next piece starts a new line anyway.
+                if matches!(inline, Inline::Break) {
+                    continue;
+                }
+            }
+        }
+        size += inline_size(&inline);
+        let Inline::Text { text, style, href } = inline else {
+            piece.push(inline);
+            continue;
+        };
+        if size <= 2 * PIECE_SIZE {
+            piece.push(Inline::Text { text, style, href });
+            continue;
+        }
+        let mut rest = text.as_str();
+        let mut room = PIECE_SIZE.saturating_sub(size - inline_size_of(rest));
+        while rest.len() > PIECE_SIZE {
+            let (start, after) = cut_text(rest, room, ' ');
+            piece.push(Inline::Text {
+                text: start.to_owned(),
+                style,
+                href: href.clone(),
+            });
+            pieces.push(std::mem::take(&mut piece));
+            rest = after;
+            room = PIECE_SIZE;
+        }
+        size = inline_size_of(rest);
+        piece.push(Inline::Text {
+            text: rest.to_owned(),
+            style,
+            href,
+        });
+    }
+    if !piece.is_empty() {
+        pieces.push(piece);
+    }
+    pieces
+}
+
+/// Cut text in front of the last `separator` in its first `max` bytes, or right
+/// there if it has none. The first part always has something in it.
+fn cut_text(text: &str, max: usize, separator: char) -> (&str, &str) {
+    if text.len() <= max {
+        return (text, "");
+    }
+    let end = text.floor_char_boundary(max);
+    let first = text.chars().next().map_or(0, char::len_utf8);
+    let cut = text[..end].rfind(separator).unwrap_or(end);
+    text.split_at(cut.max(first))
+}
+
+fn inline_size_of(text: &str) -> usize {
+    INLINE_SIZE + text.len()
+}
+
+fn inline_size(inline: &Inline) -> usize {
+    match inline {
+        Inline::Text { text, .. } => inline_size_of(text),
+        Inline::Break => INLINE_SIZE,
+        // The space around it and the file it names take time too.
+        Inline::Image { .. } => 2 * BLOCK_SIZE,
+    }
+}
+
+fn blocks_size(blocks: &[Block]) -> usize {
+    BLOCK_SIZE + blocks.iter().map(block_size).sum::<usize>()
+}
+
+fn row_size(row: &[Vec<Block>]) -> usize {
+    row.iter().map(|cell| blocks_size(cell)).sum()
+}
+
+/// About how long a block takes to lay out, in the units of `PIECE_SIZE`.
+fn block_size(block: &Block) -> usize {
+    BLOCK_SIZE
+        + match block {
+            Block::Heading { inlines, .. } | Block::Paragraph { inlines, .. } => {
+                inlines.iter().map(inline_size).sum()
+            }
+            Block::List { items, .. } => items.iter().map(|item| blocks_size(item)).sum(),
+            Block::Quote(inner) => blocks_size(inner),
+            Block::Pre(text) => text.len(),
+            Block::Table { rows, .. } => rows.iter().map(|row| row_size(row)).sum(),
+            Block::Piece(piece) => block_size(&piece.block),
+            Block::Image { .. } | Block::Rule | Block::Anchor(_) => 0,
+        }
 }
 
 /// Parse a chapter's XHTML into a block tree.
@@ -2606,5 +3035,146 @@ mod tests {
         assert!((nested("2em", "50%") - 1.0).abs() < 1e-4);
         assert!((nested("0.8em", "1.5em") - 1.2).abs() < 1e-4);
         assert!((nested("2em", "0.9rem") - 0.9).abs() < 1e-4);
+    }
+
+    fn weights(rows: &[Row]) -> Vec<usize> {
+        vec![1; rows.iter().map(Vec::len).max().unwrap_or(0)]
+    }
+
+    /// The text of a chapter's paragraphs with nothing between them, looking
+    /// into the pieces.
+    fn joined_text(blocks: &[Block], out: &mut String) {
+        for block in blocks {
+            match block {
+                Block::Piece(piece) => joined_text(std::slice::from_ref(&piece.block), out),
+                Block::Paragraph { .. } | Block::Heading { .. } => {
+                    out.push_str(&text_of(block));
+                }
+                Block::Pre(text) => out.push_str(text),
+                Block::Quote(inner) => joined_text(inner, out),
+                Block::List { items, .. } => items.iter().for_each(|item| joined_text(item, out)),
+                Block::Table { rows, .. } => {
+                    let cells = rows.iter().flatten();
+                    cells.for_each(|cell| joined_text(cell, out));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn only_enormous_blocks_are_split() {
+        let words = "plain words ";
+        for (html, is_split) in [
+            (format!("<p>{}</p>", words.repeat(4_000)), false),
+            (format!("<p>{}</p>", words.repeat(40_000)), true),
+            (format!("<p>{}</p>", "é".repeat(100_000)), true),
+            (format!("<p>{}</p>", "<i>a</i>b<br/>".repeat(10_000)), true),
+            (format!("<h1>{}</h1>", words.repeat(40_000)), true),
+            (format!("<pre>{}</pre>", words.repeat(40_000)), true),
+            (format!("<ul>{}</ul>", "<li>x</li>".repeat(100)), false),
+            (format!("<ul>{}</ul>", "<li>x</li>".repeat(10_000)), true),
+            (
+                format!("<ul><li>{}</li></ul>", "<p>x</p>".repeat(10_000)),
+                true,
+            ),
+            (
+                format!("<table>{}</table>", "<tr><td>x</td></tr>".repeat(10_000)),
+                true,
+            ),
+            (
+                format!("<table><tr>{}</tr></table>", "<td>x</td>".repeat(10_000)),
+                true,
+            ),
+            (
+                format!(
+                    "<table><tr><td>{}</td></tr></table>",
+                    "<p>x</p>".repeat(10_000)
+                ),
+                true,
+            ),
+            (
+                format!("{}{}", "<blockquote>".repeat(9), "<p>x</p>".repeat(10_000)),
+                true,
+            ),
+        ] {
+            let blocks = parse_blocks(&html);
+            let name = &html[..html.floor_char_boundary(40)];
+            assert_eq!(blocks.len(), 1, "{name}");
+            let mut before = String::new();
+            joined_text(&blocks, &mut before);
+            let pieces = split_large(blocks, weights);
+            assert_eq!(pieces.len() > 1, is_split, "{name}");
+            let mut after = String::new();
+            joined_text(&pieces, &mut after);
+            // A space or line break may be lost where a piece starts a line.
+            let bare = |text: &str| text.replace([' ', '|', '\n'], "");
+            assert!(bare(&after) == bare(&before), "{name}");
+            for piece in &pieces {
+                assert!(block_size(piece) <= LARGE_TEXT, "{name}");
+            }
+            let inside = pieces.iter().map(|piece| match piece {
+                Block::Piece(piece) => (piece.seams.above, piece.seams.below),
+                _ => (false, false),
+            });
+            let last = pieces.len() - 1;
+            for (i, seams) in inside.enumerate() {
+                assert_eq!(seams, (i > 0, i < last), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_of_a_list_go_on_counting() {
+        let long = "<p>x</p>".repeat(2_000);
+        let items = "<li>x</li>".repeat(1_000);
+        let html = format!("<ol start=\"5\">{items}<li>{long}</li>{items}</ol>");
+        let mut next = 5;
+        for piece in split_large(parse_blocks(&html), weights) {
+            let Block::Piece(piece) = piece else {
+                panic!("expected a piece");
+            };
+            let Block::List { start, items, .. } = &piece.block else {
+                panic!("expected a list");
+            };
+            assert_eq!(piece.seams.last_number, Some(2_005));
+            assert_eq!(*start, next - u64::from(piece.seams.inside_above));
+            next = start + items.len() as u64;
+        }
+        assert_eq!(next, 2_006);
+    }
+
+    #[test]
+    fn a_header_stays_with_the_first_row() {
+        let head = format!("<th>{}</th>", "wide ".repeat(4_000));
+        let html = format!(
+            "<table><tr>{head}</tr>{}</table>",
+            "<tr><td>x</td></tr>".repeat(2_000)
+        );
+        let pieces = split_large(parse_blocks(&html), weights);
+        let headers = pieces.iter().map(|piece| match piece {
+            Block::Piece(piece) => match &piece.block {
+                Block::Table { rows, header_rows } => (*header_rows, rows.len() > *header_rows),
+                _ => panic!("expected a table"),
+            },
+            _ => panic!("expected a piece"),
+        });
+        for (i, header) in headers.enumerate() {
+            assert_eq!(header, (usize::from(i == 0), true));
+        }
+        // A row without cells is still a row.
+        let rows = vec![
+            vec![Vec::new(); 250],
+            Vec::new(),
+            vec![vec![Block::Rule]; 900],
+        ];
+        let pieces = split_large(
+            vec![Block::Table {
+                rows,
+                header_rows: 1,
+            }],
+            weights,
+        );
+        assert!(pieces.len() > 1);
     }
 }

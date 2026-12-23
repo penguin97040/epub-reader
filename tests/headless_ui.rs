@@ -840,3 +840,146 @@ fn covering_the_page_keeps_its_place() {
     let after = text_rect(&frame(&ctx, &mut app, size, RawInput::default()), text);
     assert_eq!(after, before);
 }
+
+/// Open a book whose second chapter has 3,000 paragraphs of many lengths, with
+/// contents entries to three of them.
+fn app_with_long_chapter(dir: &Path) -> (Context, ReaderApp, PathBuf) {
+    let paragraphs: String = (0..3_000)
+        .map(|i| {
+            let words = "some words ".repeat(i * 7 % 40);
+            format!("<p id='p{i}'>Place {i} {words}</p>")
+        })
+        .collect();
+    let nav_points: String = [("Entry top", ""), ("Entry middle", "#p1500"), ("Entry end", "#p2900")]
+        .iter()
+        .map(|(label, id)| {
+            format!(
+                r#"<navPoint><navLabel><text>{label}</text></navLabel><content src="c2.xhtml{id}"/></navPoint>"#
+            )
+        })
+        .collect();
+    let path = dir.join("long.epub");
+    let html = |body: &str| format!("<html><body>{body}</body></html>");
+    write_epub_with(
+        &path,
+        &nav_points,
+        &html("<p>First</p>"),
+        &html(&paragraphs),
+    );
+    let (ctx, mut app) = app_in(dir, Typeface::Sans);
+    app.set_measure_limit(20);
+    app.try_open_book(path.clone(), &ctx).unwrap();
+    (ctx, app, path)
+}
+
+/// The first paragraph in view, and how far its top is below the title bar.
+fn first_place(output: &FullOutput) -> (String, f32) {
+    let mut places = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Text(text) if text.galley.text().starts_with("Place") => {
+                let name = text.galley.text().split(' ').take(2).collect::<Vec<_>>();
+                Some((name.join(" "), text.pos.y - 48.0))
+            }
+            _ => None,
+        });
+    places.next().expect("a paragraph is in view")
+}
+
+#[test]
+fn the_place_in_a_long_chapter_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app, path) = app_with_long_chapter(dir.path());
+    assert!(app.follow_link("c2.xhtml#p1234"));
+    for _ in 0..3 {
+        frame(&ctx, &mut app, WINDOW, RawInput::default());
+    }
+    // A little further, so that the view starts part of the way into a block.
+    for _ in 0..FRAMES {
+        let input = RawInput {
+            events: vec![
+                Event::PointerMoved(Pos2::new(600.0, 400.0)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -20.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        frame(&ctx, &mut app, WINDOW, input);
+    }
+    let before = first_place(&settle(&ctx, &mut app, &[]));
+    assert!(before.1 < -10.0, "{before:?}");
+    app.show_home();
+
+    // One line at the largest size used here.
+    let line = 24.0 * app.state.line_height;
+    for (size, font_size) in [
+        (WINDOW, 17.0),
+        (WINDOW, 24.0),
+        (Vec2::new(600.0, 500.0), 17.0),
+    ] {
+        let mut state = State::load_from_folder(dir.path());
+        state.font_size = font_size;
+        let ctx = Context::default();
+        let mut app = ReaderApp::from_state(&ctx, state, None);
+        app.set_measure_limit(20);
+        app.try_open_book(path.clone(), &ctx).unwrap();
+        let first = first_place(&frame(&ctx, &mut app, size, RawInput::default()));
+        assert_eq!(first.0, before.0, "{size:?} {font_size}");
+        if font_size == 17.0 && size == WINDOW {
+            assert!((first.1 - before.1).abs() <= 1.0, "{first:?} {before:?}");
+        }
+        assert!(
+            first.1 <= 0.0 && first.1 > before.1 * 3.0 - line,
+            "{first:?}"
+        );
+        // It does not drift as the rest is measured.
+        for _ in 0..20 {
+            let output = frame(&ctx, &mut app, size, RawInput::default());
+            assert_eq!(first_place(&output), first);
+        }
+    }
+}
+
+#[test]
+fn the_contents_follow_a_long_chapter() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app, _) = app_with_long_chapter(dir.path());
+    app.set_contents_open(true);
+    // Most of these places are never laid out.
+    for (link, entry) in [
+        ("c2.xhtml#p2999", "Entry end"),
+        ("c2.xhtml#p1499", "Entry top"),
+        ("c2.xhtml#p1500", "Entry middle"),
+        ("c2.xhtml#p2800", "Entry middle"),
+        ("c2.xhtml#p3", "Entry top"),
+    ] {
+        assert!(app.follow_link(link));
+        let mut output = frame(&ctx, &mut app, WINDOW, RawInput::default());
+        for _ in 0..2 {
+            output = frame(&ctx, &mut app, WINDOW, RawInput::default());
+        }
+        assert!(app.layout_counts().0 < 100);
+        assert!(app.layout_counts().1 > 2_000);
+        assert_eq!(marked_entries(&output), [entry], "{link}");
+    }
+}
+
+#[test]
+fn an_old_saved_place_lands_nearby() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut app, _) = app_with_long_chapter(dir.path());
+    app.show_chapter(1);
+    // Half of the height, as it used to be saved, is about half of the blocks.
+    app.scroll_to_fraction(0.5);
+    let output = frame(&ctx, &mut app, WINDOW, RawInput::default());
+    assert_eq!(first_place(&output).0, "Place 1500");
+    let (chapter, fraction) = app.place().unwrap();
+    assert_eq!(chapter, 1);
+    assert!((fraction - 0.5).abs() < 0.001);
+}

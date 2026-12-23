@@ -7,16 +7,20 @@ use std::io::Cursor;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use egui::emath::GuiRounding as _;
 use egui::{
     Align, Align2, Color32, ColorImage, Context, CornerRadius, FontFamily, FontId, Frame, Id,
     Image, Key, Layout, Margin, Order, PointerButton, Pos2, Rangef, Rect, Response, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
-    ViewportCommand,
+    ViewportCommand, scroll_area::ScrollBarVisibility,
 };
 
 use crate::book::{Book, COVER_KEY, TocNode};
-use crate::render::{Align as HtmlAlign, Block, Inline, SpanStyle, parse_blocks};
+use crate::render::{
+    Align as HtmlAlign, Block, Inline, Seams, SpanStyle, parse_blocks, split_large,
+};
 use crate::state::{Position, State, Typeface};
 use crate::theme;
 
@@ -62,10 +66,21 @@ const MAX_LINK_LABEL: usize = 300;
 const MAX_LINK_BYTES: usize = 2048;
 /// Space above the first line of a chapter.
 const CHAPTER_TOP: f32 = 32.0;
+/// Space below the last one.
+const CHAPTER_END: f32 = 64.0;
 /// Space left above the place a link leads to.
 const ANCHOR_MARGIN: f32 = 10.0;
 /// Most places kept to go back to after following links.
 const MAX_HISTORY: usize = 16;
+/// Once drawing the page has taken this long, the blocks off screen that have
+/// yet to be measured wait for the next frame. This leaves more than half of a
+/// frame at 60 Hz for the rest.
+const MEASURE_TIME: Duration = Duration::from_millis(6);
+/// Scrolling further than this many screens at once goes by the estimated
+/// heights, rather than measuring everything on the way.
+const MAX_WALK: f32 = 2.0;
+/// Most memory for the parsed chapters kept besides the one being read.
+const MAX_CHAPTER_BYTES: usize = 64 << 20;
 
 pub struct ReaderApp {
     pub state: State,
@@ -74,9 +89,42 @@ pub struct ReaderApp {
     pending_path: Option<PathBuf>,
     /// Images of the chapter on screen, and the sidebar cover.
     textures: HashMap<String, BookImage>,
-    blocks: HashMap<usize, Arc<Vec<Block>>>,
+    blocks: HashMap<usize, Chapter>,
+    /// How many blocks off screen to measure in a frame, instead of going by
+    /// the time taken. For tests, which must not depend on the machine's speed.
+    measure_limit: Option<usize>,
     icon: Option<TextureHandle>,
     settings_open: bool,
+}
+
+/// Which block of a chapter has each id that links can point at, in it or as
+/// itself.
+type Anchors = HashMap<Arc<str>, usize>;
+
+/// A parsed chapter, ready to draw.
+struct Chapter {
+    blocks: Arc<Vec<Block>>,
+    anchors: Arc<Anchors>,
+    /// About how much memory it takes.
+    bytes: usize,
+    /// Number of the frame that last drew it.
+    last_drawn: u64,
+}
+
+impl Chapter {
+    fn parse(html: &str) -> Self {
+        let blocks = split_large(parse_blocks(html), column_weights);
+        let mut anchors = Anchors::new();
+        for (i, block) in blocks.iter().enumerate() {
+            find_anchors(block, i, &mut anchors);
+        }
+        Self {
+            bytes: blocks.iter().map(memory_used).sum(),
+            blocks: Arc::new(blocks),
+            anchors: Arc::new(anchors),
+            last_drawn: 0,
+        }
+    }
 }
 
 /// What is known about an image the book names.
@@ -106,7 +154,15 @@ enum BookTexture {
 /// Running totals for one drawing of a chapter.
 #[derive(Default)]
 struct DrawTally {
-    /// Tables drawn so far, to give each its own id.
+    /// Blocks laid out so far, counting those inside others.
+    blocks: usize,
+    /// Set when an image's size had to wait for another frame, so that the
+    /// height of the block it is in is not final.
+    waiting: bool,
+    /// Set while measuring blocks that may never be looked at, which is no
+    /// reason to read their images.
+    is_ahead: bool,
+    /// Tables drawn so far in the same `Ui`, to give each its own id.
     tables: usize,
     /// Memory used by the images decoded so far.
     decoded: u64,
@@ -128,11 +184,15 @@ struct ReaderState {
     book: Book,
     chapter: usize,
     show_toc: bool,
+    /// The place at the top of the view, counted in blocks: how many are above
+    /// it and how much of the one there, over the number in the chapter. The
+    /// same place has the same fraction at any window or text size.
     fraction: f32,
     restore: Option<f32>,
     /// The id to restore to instead, if the chapter turns out to have it.
     anchor: Option<String>,
-    pending_offset: Option<f32>,
+    /// Where the blocks of the chapter are, once it has been drawn.
+    page: Option<PageLayout>,
     /// Chapters and fractions that links were followed from, oldest first.
     history: Vec<(usize, f32)>,
     /// The contents entry being read, counting them in the order drawn.
@@ -220,6 +280,7 @@ impl ReaderApp {
             pending_path,
             textures: HashMap::new(),
             blocks: HashMap::new(),
+            measure_limit: None,
             icon: None,
             settings_open: false,
         }
@@ -268,7 +329,7 @@ impl ReaderApp {
                     anchor: None,
                     book,
                     show_toc: false,
-                    pending_offset: None,
+                    page: None,
                     history: Vec::new(),
                     entry: current_entry(&toc, chapter, 0.0, |_| None),
                     toc,
@@ -533,9 +594,9 @@ impl ReaderApp {
             reader.fraction = 0.0;
             reader.restore = Some(0.0);
             reader.anchor = None;
-            reader.pending_offset = None;
             if reader.chapter != chapter {
                 reader.chapter = chapter;
+                reader.page = None;
                 reader.entry = current_entry(&reader.toc, chapter, 0.0, |_| None);
                 // Free the old chapter's images; the sidebar still needs the cover.
                 self.textures.retain(|key, _| key == COVER_KEY);
@@ -550,6 +611,38 @@ impl ReaderApp {
         if let Screen::Reader(reader) = &mut self.screen {
             reader.anchor = anchor;
         }
+    }
+
+    /// A chapter of the open book, parsed if it has not been kept. Others make
+    /// room for it, longest unused first.
+    fn chapter(&mut self, index: usize, frame: u64) -> (Arc<Vec<Block>>, Arc<Anchors>) {
+        if !self.blocks.contains_key(&index) {
+            let html = match &self.screen {
+                Screen::Reader(reader) => reader.book.chapters.get(index).map(|c| c.html.as_str()),
+                _ => None,
+            };
+            let chapter = Chapter::parse(html.unwrap_or_default());
+            let mut others: Vec<_> = self
+                .blocks
+                .iter()
+                .map(|(index, chapter)| (chapter.last_drawn, *index, chapter.bytes))
+                .collect();
+            others.sort_unstable();
+            let mut kept: usize = others.iter().map(|(_, _, bytes)| bytes).sum();
+            for (_, index, bytes) in others {
+                if kept <= MAX_CHAPTER_BYTES {
+                    break;
+                }
+                self.blocks.remove(&index);
+                kept -= bytes;
+            }
+            self.blocks.insert(index, chapter);
+        }
+        let Some(chapter) = self.blocks.get_mut(&index) else {
+            return Default::default();
+        };
+        chapter.last_drawn = frame;
+        (chapter.blocks.clone(), chapter.anchors.clone())
     }
 
     /// Return to where the last link was followed.
@@ -906,8 +999,40 @@ impl ReaderApp {
         known
     }
 
-    /// Scroll the chapter to a fraction of its height, over the next two
-    /// frames. Returns whether a book is open.
+    /// Parse the chapter being read, as drawing it would.
+    pub fn load_chapter(&mut self) {
+        if let Screen::Reader(reader) = &self.screen {
+            self.chapter(reader.chapter, 0);
+        }
+    }
+
+    /// Measure this many blocks off screen in each frame, however long it takes.
+    pub fn set_measure_limit(&mut self, blocks: usize) {
+        self.measure_limit = Some(blocks);
+    }
+
+    /// How many blocks the last frame laid out, counting those inside others,
+    /// and how many have yet to be measured.
+    pub fn layout_counts(&self) -> (usize, usize) {
+        match &self.screen {
+            Screen::Reader(reader) => reader
+                .page
+                .as_ref()
+                .map_or((0, 0), |page| (page.laid_out, page.unchecked)),
+            _ => (0, 0),
+        }
+    }
+
+    /// The place to save for the open book, as `Position` has it.
+    pub fn place(&self) -> Option<(usize, f32)> {
+        match &self.screen {
+            Screen::Reader(reader) => Some((reader.chapter, reader.fraction)),
+            _ => None,
+        }
+    }
+
+    /// Scroll the chapter to a fraction of its blocks, in the next frame.
+    /// Returns whether a book is open.
     pub fn scroll_to_fraction(&mut self, fraction: f32) -> bool {
         let Screen::Reader(reader) = &mut self.screen else {
             return false;
@@ -917,7 +1042,7 @@ impl ReaderApp {
         true
     }
 
-    /// Follow a link to another place in the book, over the next two frames.
+    /// Follow a link to another place in the book, within the next two frames.
     /// Returns whether the book has the chapter it names.
     pub fn follow_link(&mut self, href: &str) -> bool {
         let Screen::Reader(reader) = &mut self.screen else {
@@ -1831,8 +1956,7 @@ impl ReaderApp {
                 if toc_covers_page {
                     return Vec::new();
                 }
-                let (chapter_index, restore, anchor, pending_offset, base) = match &mut self.screen
-                {
+                let (chapter_index, restore, anchor, page, base) = match &mut self.screen {
                     Screen::Reader(reader) => {
                         let chapter_index = reader.chapter;
                         let base = reader
@@ -1845,68 +1969,85 @@ impl ReaderApp {
                             chapter_index,
                             reader.restore.take(),
                             reader.anchor.take(),
-                            reader.pending_offset.take(),
+                            reader.page.take(),
                             base,
                         )
                     }
                     _ => return Vec::new(),
                 };
 
-                let blocks = self
-                    .blocks
-                    .entry(chapter_index)
-                    .or_insert_with(|| match &self.screen {
-                        Screen::Reader(reader) => reader
-                            .book
-                            .chapters
-                            .get(chapter_index)
-                            .map(|c| Arc::new(parse_blocks(&c.html)))
-                            .unwrap_or_default(),
-                        _ => Arc::default(),
-                    })
-                    .clone();
+                let (blocks, anchors) = self.chapter(chapter_index, ctx.cumulative_frame_nr());
+                let mut page = page.unwrap_or_default();
+                let target = restore.map(|fraction| {
+                    let block = anchor.as_ref().and_then(|id| anchors.get(id.as_str()));
+                    block.map_or(Target::Fraction(fraction), |block| Target::Block(*block))
+                });
 
-                let mut area = ScrollArea::vertical()
+                let area = ScrollArea::vertical()
                     .id_salt(("chapter", chapter_index))
-                    .auto_shrink(false);
-                if let Some(offset) = pending_offset {
-                    area = area.vertical_scroll_offset(offset);
+                    .auto_shrink(false)
+                    .vertical_scroll_offset(page.scroll);
+                if page.is_corrected {
+                    // The new offset can be past the end that egui remembers,
+                    // which is not a reason to spring back.
+                    ui.spacing_mut().scroll.kinetic.rubber_band = false;
                 }
                 let column_width = self.state.column_width;
                 let mut tally = DrawTally::default();
+                let mut offset = 0.0;
                 let mut top = 0.0;
-                let output = area.show(ui, |ui| {
-                    top = ui.cursor().top();
+                let output = area.show_viewport(ui, |ui, viewport| {
+                    top = ui.clip_rect().top();
                     column(ui, column_width, |ui| {
-                        ui.add_space(CHAPTER_TOP);
-                        let actions =
-                            draw_blocks(ui, self, &base, chapter_index, &blocks, &mut tally);
-                        ui.add_space(64.0);
-                        actions
+                        let mut view = PageView {
+                            ui,
+                            app: self,
+                            base: &base,
+                            chapter: chapter_index,
+                            blocks: &blocks,
+                            tally: &mut tally,
+                            page: &mut page,
+                            actions: Vec::new(),
+                        };
+                        offset = view.show(viewport, target);
+                        view.actions
                     })
                 });
+                page.laid_out = tally.blocks;
 
-                let scrollable = (output.content_size.y - output.inner_rect.height()).max(1.0);
-                // How far down the chapter an id is.
-                let place = |id: &str| tally.anchors.get(id).map(|y| y - top);
-                if let Screen::Reader(reader) = &mut self.screen {
-                    if let Some(fraction) = restore {
-                        let target = anchor
-                            .and_then(|id| place(&id))
-                            .map_or(fraction * scrollable, |y| y - ANCHOR_MARGIN)
-                            .clamp(0.0, scrollable);
-                        reader.pending_offset = Some(target);
+                // What the wheel or the scroll bar did takes effect in the
+                // next frame.
+                let moved = output.state.clamped_offset().y - offset;
+                page.scroll = page.offset + moved + output.state.overscroll().y;
+                page.is_corrected = page.offset != offset;
+                if moved != 0.0 || page.is_corrected {
+                    ctx.request_repaint();
+                }
+                // Links lead to the very line, even inside a list or a table.
+                if restore.is_some()
+                    && let Some(y) = anchor.and_then(|id| tally.anchors.get(id.as_str()))
+                {
+                    let nudge = y - ANCHOR_MARGIN - top;
+                    if nudge.abs() >= 1.0 {
+                        page.nudge = nudge;
                         ctx.request_repaint();
-                    } else {
-                        let offset = output.state.clamped_offset().y;
-                        reader.fraction = (offset / scrollable).clamp(0.0, 1.0);
-                        let entry = current_entry(&reader.toc, chapter_index, offset, place);
-                        if reader.entry != entry {
-                            reader.entry = entry;
-                            // The sidebar has already been drawn.
-                            ctx.request_repaint();
-                        }
                     }
+                }
+                // How far down the chapter an id is. One inside a block that
+                // is not laid out counts as being at the top of the block.
+                let place = |id: &str| {
+                    let drawn = tally.anchors.get(id).map(|y| y - top + page.offset);
+                    drawn.or_else(|| Some(page.top_of(*anchors.get(id)?) as f32))
+                };
+                if let Screen::Reader(reader) = &mut self.screen {
+                    reader.fraction = page.fraction();
+                    let entry = current_entry(&reader.toc, chapter_index, page.offset, place);
+                    if reader.entry != entry {
+                        reader.entry = entry;
+                        // The sidebar has already been drawn.
+                        ctx.request_repaint();
+                    }
+                    reader.page = Some(page);
                 }
                 output.inner
             })
@@ -1922,7 +2063,7 @@ impl ReaderApp {
             _ => 0,
         };
         let overall = if chapters > 0 {
-            ((chapter as f32 + self.reader_fraction()) / chapters as f32).clamp(0.0, 1.0)
+            ((chapter as f32 + self.reader_progress()) / chapters as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -1983,9 +2124,11 @@ impl ReaderApp {
         }
     }
 
-    fn reader_fraction(&self) -> f32 {
+    /// How far through the chapter the view is: 0 at the top and 1 when the end
+    /// is in view, which is further than `fraction` ever gets.
+    fn reader_progress(&self) -> f32 {
         match &self.screen {
-            Screen::Reader(r) => r.fraction,
+            Screen::Reader(r) => r.page.as_ref().map_or(r.fraction, |page| page.progress),
             _ => 0.0,
         }
     }
@@ -2682,6 +2825,543 @@ fn body_text(ui: &mut Ui, text: &str) {
     );
 }
 
+// -- the page --------------------------------------------------------------
+
+/// Blocks whose heights are added up together, so that finding a place in a
+/// chapter is a search over the sums and then over one of these runs.
+const RUN: usize = 128;
+
+/// What the height of a block depends on, besides its content.
+#[derive(Clone, Copy, PartialEq)]
+struct LayoutInputs {
+    width: f32,
+    prefs: LayoutPrefs,
+    pixels_per_point: f32,
+}
+
+/// Where to scroll to.
+#[derive(Clone, Copy)]
+enum Target {
+    /// A place in the terms of `ReaderState::fraction`.
+    Fraction(f32),
+    /// Just above a block.
+    Block(usize),
+}
+
+/// The heights of a chapter's blocks and the place at the top of the view.
+///
+/// Only blocks near the view are laid out. The place is kept as a block and a
+/// distance into it, so it stays put when the heights of others turn out to be
+/// different from their estimates. Offsets are in points from the top of the
+/// chapter, and are only as good as the heights above them.
+#[derive(Default)]
+struct PageLayout {
+    /// What the heights were measured with. `None` before the first drawing.
+    inputs: Option<LayoutInputs>,
+    /// Height of each block with the space around it, or if that has not been
+    /// measured, an estimate as a negative number.
+    heights: Vec<f32>,
+    /// Sum of the heights in each run.
+    sums: Vec<f64>,
+    /// Offset of the first block in each run.
+    starts: Vec<f64>,
+    starts_are_stale: bool,
+    /// The block at the top of the view, and how much of it is above that.
+    top: usize,
+    above: f32,
+    /// The place that was drawn last, and `above` rounded to whole pixels then.
+    drawn: Option<(usize, f32, f32)>,
+    /// Offset of the view as of the last frame, and the largest it can be.
+    offset: f32,
+    max_offset: f32,
+    /// Offset to give to the scroll area in the next frame, which differs from
+    /// `offset` by how far the reader has scrolled.
+    scroll: f32,
+    /// Whether the offset has changed without the view moving.
+    is_corrected: bool,
+    /// How far to scroll in the next frame.
+    nudge: f32,
+    /// The next block to measure, if it needs that, and how many are left.
+    next: usize,
+    unchecked: usize,
+    progress: f32,
+    /// Blocks laid out in the last frame.
+    laid_out: usize,
+}
+
+impl PageLayout {
+    /// Take the heights as estimates from now on, keeping the place.
+    fn forget_heights(&mut self, inputs: LayoutInputs, blocks: &[Block]) {
+        if self.inputs.is_none() {
+            let last = blocks.len().saturating_sub(1);
+            let estimate = |(i, block)| -> f32 {
+                let height = estimated_height(block, &inputs.prefs, inputs.width);
+                // Whole numbers add up exactly.
+                -(height + space_around(i, last)).clamp(1.0, 1e6).round()
+            };
+            self.heights = blocks.iter().enumerate().map(estimate).collect();
+        } else {
+            for height in &mut self.heights {
+                *height = -height.abs().max(1.0);
+            }
+        }
+        let sum = |run: &[f32]| run.iter().map(|height| f64::from(height.abs())).sum();
+        self.sums = self.heights.chunks(RUN).map(sum).collect();
+        self.starts_are_stale = true;
+        self.inputs = Some(inputs);
+        self.drawn = None;
+        self.next = self.top;
+        self.unchecked = blocks.len();
+    }
+
+    fn height(&self, block: usize) -> f32 {
+        self.heights[block].abs()
+    }
+
+    fn is_measured(&self, block: usize) -> bool {
+        self.heights[block].is_sign_positive()
+    }
+
+    fn set_height(&mut self, block: usize, height: f32, is_final: bool) {
+        let height = if is_final {
+            // Adding zero makes a negative zero positive.
+            height.max(0.0) + 0.0
+        } else {
+            -height.max(1.0)
+        };
+        let change = f64::from(height.abs()) - f64::from(self.height(block));
+        self.heights[block] = height;
+        if change != 0.0 {
+            self.sums[block / RUN] += change;
+            self.starts_are_stale = true;
+        }
+    }
+
+    fn update_starts(&mut self) {
+        if self.starts_are_stale {
+            let mut start = 0.0;
+            self.starts.clear();
+            self.starts.extend(self.sums.iter().map(|sum| {
+                start += sum;
+                start - sum
+            }));
+            self.starts_are_stale = false;
+        }
+    }
+
+    /// Offset of a block. `update_starts` must have been called since the last
+    /// change of a height.
+    fn start(&self, block: usize) -> f64 {
+        let run = block / RUN;
+        let before = &self.heights[run * RUN..block];
+        let start = self.starts.get(run).copied().unwrap_or_default();
+        start + before.iter().map(|h| f64::from(h.abs())).sum::<f64>()
+    }
+
+    /// Offset of a block's own top, below the space above the first one.
+    fn top_of(&self, block: usize) -> f64 {
+        self.start(block) + f64::from(space_above(block))
+    }
+
+    fn total(&self) -> f64 {
+        self.starts.last().copied().unwrap_or_default()
+            + self.sums.last().copied().unwrap_or_default()
+    }
+
+    /// The block at an offset, and how far into the block it is.
+    fn locate(&self, offset: f64) -> (usize, f32) {
+        let run = self.starts.partition_point(|start| *start <= offset);
+        let mut block = run.saturating_sub(1) * RUN;
+        let mut left = offset - self.starts.get(run.saturating_sub(1)).unwrap_or(&0.0);
+        while block + 1 < self.heights.len() && left >= f64::from(self.height(block)) {
+            left -= f64::from(self.height(block));
+            block += 1;
+        }
+        (block, left.max(0.0) as f32)
+    }
+
+    /// A place as a number of blocks from the top of the chapter.
+    fn in_blocks(&self, block: usize, above: f32) -> f64 {
+        let height = self.heights.get(block).map_or(0.0, |height| height.abs());
+        let share = if height > 0.0 { above / height } else { 0.0 };
+        block as f64 + f64::from(share.clamp(0.0, 1.0))
+    }
+
+    fn fraction(&self) -> f32 {
+        let count = self.heights.len().max(1) as f64;
+        (self.in_blocks(self.top, self.above) / count) as f32
+    }
+}
+
+/// Space above the first block of the chapter, which counts as part of it.
+fn space_above(block: usize) -> f32 {
+    if block == 0 { CHAPTER_TOP } else { 0.0 }
+}
+
+/// Space above the first block of the chapter and below the last.
+fn space_around(block: usize, last: usize) -> f32 {
+    space_above(block) + if block == last { CHAPTER_END } else { 0.0 }
+}
+
+/// Draws the part of a chapter that is in view.
+struct PageView<'a> {
+    ui: &'a mut Ui,
+    app: &'a mut ReaderApp,
+    base: &'a str,
+    chapter: usize,
+    blocks: &'a [Block],
+    tally: &'a mut DrawTally,
+    page: &'a mut PageLayout,
+    actions: Vec<LinkAction>,
+}
+
+impl PageView<'_> {
+    /// Draw a frame and take up the height of the whole chapter. `viewport` is
+    /// what the scroll area shows of it. Returns the offset that this was
+    /// drawn for, without any overscroll.
+    fn show(&mut self, viewport: Rect, target: Option<Target>) -> f32 {
+        let started = Instant::now();
+        let count = self.blocks.len();
+        if count == 0 {
+            self.ui.add_space(CHAPTER_TOP + CHAPTER_END);
+            return self.page.offset;
+        }
+        let inputs = LayoutInputs {
+            width: self.ui.available_width(),
+            prefs: LayoutPrefs::of(&self.app.state),
+            pixels_per_point: self.ui.pixels_per_point(),
+        };
+        if self.page.inputs != Some(inputs) {
+            let is_new = self.page.inputs.is_none();
+            let place = self.page.in_blocks(self.page.top, self.page.above);
+            self.page.forget_heights(inputs, self.blocks);
+            if !is_new {
+                self.go_to(place);
+            }
+        }
+
+        // egui works out the scrolling from the offset it was given.
+        let view_height = viewport.height();
+        let offset = viewport.min.y.clamp(0.0, self.page.max_offset);
+        let overscroll = viewport.min.y - offset;
+        let nudge = std::mem::take(&mut self.page.nudge);
+        match target {
+            Some(Target::Fraction(fraction)) => {
+                let place = f64::from(fraction) * count as f64;
+                // Undo the rounding of a place right at the top of a block.
+                let nearest = place.round();
+                let is_top = (place - nearest).abs() <= f64::from(f32::EPSILON) * count as f64;
+                self.go_to(if is_top { nearest } else { place });
+            }
+            Some(Target::Block(block)) => {
+                self.page.top = block;
+                self.page.above = space_above(block);
+                self.scroll_by(-ANCHOR_MARGIN, view_height);
+            }
+            None => self.scroll_by(offset - self.page.offset + nudge, view_height),
+        }
+        self.fill(view_height);
+        self.draw(view_height, overscroll);
+
+        // The scroll bar follows the pointer while it is dragged, so the
+        // height of the chapter must not change under it. Any overscroll is
+        // about to end by itself.
+        if overscroll == 0.0 && !self.ui.input(|i| i.pointer.any_down()) {
+            self.measure_more(started);
+            if self.page.unchecked > 0 {
+                self.ui.ctx().request_repaint();
+            }
+        }
+
+        let page = &mut *self.page;
+        page.update_starts();
+        let place = page.start(page.top) + f64::from(page.above);
+        let total = page.total();
+        page.offset = place as f32;
+        page.max_offset = (total - f64::from(view_height)).max(0.0) as f32;
+        page.progress = if page.max_offset > 0.0 {
+            let (block, above) = page.locate(total - f64::from(view_height));
+            let end = page.in_blocks(block, above);
+            (page.in_blocks(page.top, page.above) / end).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        // What is below the view is in its final place, but the scroll area
+        // still counts what is above it as it was before this frame.
+        self.ui.add_space(offset + (total - place) as f32);
+        offset
+    }
+
+    /// Go to a place given as a number of blocks from the top of the chapter.
+    fn go_to(&mut self, place: f64) {
+        let last = self.blocks.len() - 1;
+        let block = (place.max(0.0) as usize).min(last);
+        self.measure(block);
+        self.page.top = block;
+        self.page.above = (place - block as f64) as f32 * self.page.height(block);
+    }
+
+    /// Move the view, measuring the blocks it passes. A long way is a jump by
+    /// the estimated heights instead.
+    fn scroll_by(&mut self, distance: f32, view_height: f32) {
+        if distance == 0.0 {
+            return;
+        }
+        if distance.abs() > MAX_WALK * view_height {
+            self.page.update_starts();
+            let from = self.page.start(self.page.top) + f64::from(self.page.above);
+            let end = (self.page.total() - f64::from(view_height)).max(0.0);
+            let to = (from + f64::from(distance)).clamp(0.0, end);
+            let (block, above) = self.page.locate(to);
+            self.go_to(self.page.in_blocks(block, above));
+            return;
+        }
+        self.page.above += distance;
+        while self.page.above < 0.0 && self.page.top > 0 {
+            self.page.top -= 1;
+            self.measure(self.page.top);
+            self.page.above += self.page.height(self.page.top);
+        }
+        self.page.above = self.page.above.max(0.0);
+        self.measure(self.page.top);
+        while self.page.above >= self.page.height(self.page.top)
+            && self.page.top + 1 < self.blocks.len()
+        {
+            self.page.above -= self.page.height(self.page.top);
+            self.page.top += 1;
+            self.measure(self.page.top);
+        }
+    }
+
+    /// Measure the blocks in view, and move up if the chapter ends before the
+    /// bottom of it.
+    fn fill(&mut self, view_height: f32) {
+        let mut room = view_height + self.page.above;
+        for block in self.page.top..self.blocks.len() {
+            if room <= 0.0 {
+                return;
+            }
+            self.measure(block);
+            room -= self.page.height(block);
+        }
+        if room > 0.0 {
+            self.scroll_by(-room.min(view_height), view_height);
+        }
+    }
+
+    /// Find the height of a block, if it is not known, without drawing it.
+    fn measure(&mut self, block: usize) {
+        if self.page.is_measured(block) {
+            return;
+        }
+        if matches!(self.blocks[block], Block::Anchor(_)) {
+            let last = self.blocks.len() - 1;
+            self.page.set_height(block, space_around(block, last), true);
+            return;
+        }
+        let id = Id::unique(("measured_block", self.chapter, block));
+        self.lay_out(block, 0.0, UiBuilder::new().scope_id(id).invisible());
+    }
+
+    /// Lay out a block with its top at `y`, and note its height.
+    fn lay_out(&mut self, block: usize, y: f32, builder: UiBuilder) {
+        let area = self.ui.max_rect();
+        let top = y + space_above(block);
+        let rect = Rect::from_x_y_ranges(area.x_range(), top..=top.max(area.bottom()));
+        let layout = Layout::top_down(Align::Min);
+        let mut ui = self.ui.new_child(builder.max_rect(rect).layout(layout));
+        self.tally.tables = 0;
+        self.tally.waiting = false;
+        let mut actions = draw_blocks(
+            &mut ui,
+            self.app,
+            self.base,
+            self.chapter,
+            std::slice::from_ref(&self.blocks[block]),
+            self.tally,
+        );
+        self.actions.append(&mut actions);
+        let height = ui.cursor().top() - top + space_around(block, self.blocks.len() - 1);
+        // Without its images the estimate is better.
+        if !(self.tally.is_ahead && self.tally.waiting) {
+            self.page.set_height(block, height, !self.tally.waiting);
+        }
+    }
+
+    fn draw(&mut self, view_height: f32, overscroll: f32) {
+        let view_top = self.ui.clip_rect().top();
+        let pixels_per_point = self.ui.pixels_per_point();
+        let (top, above) = (self.page.top, self.page.above);
+        let rounded = match self.page.drawn {
+            Some((drawn_top, drawn_above, rounded)) if (drawn_top, drawn_above) == (top, above) => {
+                rounded
+            }
+            _ => {
+                // The chapter as a whole sits on whole pixels, not each block.
+                self.page.update_starts();
+                let start = self.page.start(top);
+                let origin = (f64::from(view_top) - start - f64::from(above))
+                    .round_to_pixels(pixels_per_point)
+                    .round_ui();
+                (f64::from(view_top) - origin - start) as f32
+            }
+        };
+        self.page.drawn = Some((top, above, rounded));
+
+        let mut y = view_top - rounded - overscroll.round_to_pixels(pixels_per_point);
+        for block in top..self.blocks.len() {
+            if y >= view_top + view_height {
+                break;
+            }
+            if let Block::Anchor(id) = &self.blocks[block] {
+                let place = y + space_above(block);
+                self.tally.anchors.entry(id.clone()).or_insert(place);
+                self.measure(block);
+            } else {
+                // The same id in every frame, so that clicks work.
+                let id = Id::unique(("block", self.chapter, block));
+                self.lay_out(block, y, UiBuilder::new().scope_id(id));
+            }
+            y += self.page.height(block);
+        }
+    }
+
+    /// Measure some of the blocks that have not been, from the view to the end
+    /// of the chapter and then from its top. Those with images not read yet
+    /// keep their estimates until they are near the view.
+    fn measure_more(&mut self, started: Instant) {
+        let mut measured = 0;
+        while self.page.unchecked > 0 {
+            let block = self.page.next;
+            if !self.page.is_measured(block) {
+                let is_enough = match self.app.measure_limit {
+                    Some(limit) => measured >= limit,
+                    // At least one, or a slow machine would never finish.
+                    None => measured > 0 && started.elapsed() >= MEASURE_TIME,
+                };
+                if is_enough {
+                    return;
+                }
+                self.tally.is_ahead = true;
+                self.measure(block);
+                self.tally.is_ahead = false;
+                measured += 1;
+            }
+            self.page.next = (block + 1) % self.blocks.len();
+            self.page.unchecked -= 1;
+        }
+    }
+}
+
+/// Note which top-level block the ids in a block are in.
+fn find_anchors(block: &Block, index: usize, out: &mut Anchors) {
+    match block {
+        Block::Anchor(id) => {
+            out.entry(id.clone()).or_insert(index);
+        }
+        Block::Piece(piece) => find_anchors(&piece.block, index, out),
+        Block::Quote(inner) => inner.iter().for_each(|b| find_anchors(b, index, out)),
+        Block::List { items, .. } => {
+            let blocks = items.iter().flatten();
+            blocks.for_each(|b| find_anchors(b, index, out));
+        }
+        Block::Table { rows, .. } => {
+            let blocks = rows.iter().flatten().flatten();
+            blocks.for_each(|b| find_anchors(b, index, out));
+        }
+        _ => {}
+    }
+}
+
+/// About how much memory a block takes, with everything in it.
+fn memory_used(block: &Block) -> usize {
+    let inlines_use = |inlines: &Vec<Inline>| -> usize {
+        let text = inlines.iter().map(|inline| match inline {
+            Inline::Text { text, href, .. } => text.len() + href.as_ref().map_or(0, String::len),
+            Inline::Image { src, alt } => src.len() + alt.len(),
+            Inline::Break => 0,
+        });
+        inlines.len() * size_of::<Inline>() + text.sum::<usize>()
+    };
+    size_of::<Block>()
+        + match block {
+            Block::Heading { inlines, .. } | Block::Paragraph { inlines, .. } => {
+                inlines_use(inlines)
+            }
+            Block::List { items, .. } => {
+                items.len() * size_of::<Vec<Block>>()
+                    + items.iter().flatten().map(memory_used).sum::<usize>()
+            }
+            Block::Quote(inner) => inner.iter().map(memory_used).sum(),
+            Block::Pre(text) => text.len(),
+            Block::Image { src, alt } => src.len() + alt.len(),
+            Block::Table { rows, .. } => {
+                let cells = rows.iter().flatten();
+                cells.clone().count() * size_of::<Vec<Block>>()
+                    + cells.flatten().map(memory_used).sum::<usize>()
+            }
+            Block::Anchor(id) => id.len(),
+            Block::Piece(piece) => size_of::<Seams>() + memory_used(&piece.block),
+            Block::Rule => 0,
+        }
+}
+
+/// A guess at the height of a block in a column this wide, to go by until it
+/// is measured. It has to be quick more than it has to be right.
+fn estimated_height(block: &Block, prefs: &LayoutPrefs, width: f32) -> f32 {
+    /// Usual width of a character, in multiples of the font size.
+    const CHARACTER: f32 = 0.5;
+    let line = prefs.font_size * prefs.line_height;
+    let per_line = (width / (prefs.font_size * CHARACTER)).max(4.0);
+    let text_height = |inlines: &[Inline]| {
+        let mut rows = 0.0;
+        let mut length = 0;
+        for inline in inlines {
+            match inline {
+                Inline::Text { text, .. } => length += text.len(),
+                Inline::Break => {
+                    rows += (length as f32 / per_line).ceil().max(1.0);
+                    length = 0;
+                }
+                Inline::Image { .. } => rows += 8.0,
+            }
+        }
+        (rows + (length as f32 / per_line).ceil()) * line
+    };
+    let blocks_height = |blocks: &[Block], width: f32| -> f32 {
+        let heights = blocks.iter().map(|b| estimated_height(b, prefs, width));
+        heights.sum()
+    };
+    match block {
+        Block::Heading { inlines, .. } => text_height(inlines) * 1.3 + 27.0,
+        Block::Paragraph { inlines, .. } => text_height(inlines) + 13.0,
+        Block::List { items, .. } => {
+            let width = width - MARKER_WIDTH;
+            let heights = items
+                .iter()
+                .map(|item| blocks_height(item, width).max(line));
+            heights.sum()
+        }
+        Block::Quote(inner) => blocks_height(inner, width - 20.0),
+        Block::Pre(text) => {
+            let rows = text.len() as f32 / per_line;
+            rows.max(text.bytes().filter(|b| *b == b'\n').count() as f32) * line
+        }
+        Block::Image { .. } => 300.0,
+        Block::Rule => 26.0,
+        Block::Table { rows, .. } => {
+            let row_height = |row: &Vec<Vec<Block>>| {
+                let width = width / row.len().max(1) as f32;
+                let heights = row.iter().map(|cell| blocks_height(cell, width));
+                heights.fold(0.0, f32::max) + TABLE_GAP.y
+            };
+            rows.iter().map(row_height).sum()
+        }
+        Block::Anchor(_) => 0.0,
+        Block::Piece(piece) => estimated_height(&piece.block, prefs, width),
+    }
+}
+
 // -- chapter drawing ------------------------------------------------------
 
 /// Narrowest width text or an image is laid out at, however deeply nested.
@@ -3133,12 +3813,21 @@ impl DrawView<'_> {
             if block.is_empty() {
                 continue;
             }
-            self.block(block);
+            self.block(block, &Seams::default());
         }
     }
 
-    fn block(&mut self, block: &Block) {
+    /// Take back the space egui adds after everything, so that the next piece
+    /// of the same block follows on directly.
+    fn close_seam(&mut self) {
+        let spacing = self.ui.spacing().item_spacing.y;
+        self.ui.add_space(-spacing);
+    }
+
+    fn block(&mut self, block: &Block, seams: &Seams) {
+        self.tally.blocks += 1;
         match block {
+            Block::Piece(piece) => self.block(&piece.block, &piece.seams),
             Block::Heading {
                 level,
                 inlines,
@@ -3152,9 +3841,15 @@ impl DrawView<'_> {
                     5 => 1.0,
                     _ => 0.95,
                 };
-                self.ui.add_space(16.0);
+                if !seams.above {
+                    self.ui.add_space(16.0);
+                }
                 self.paragraph(inlines, *align, 0.0, scale, true);
-                self.ui.add_space(8.0);
+                if seams.below {
+                    self.close_seam();
+                } else {
+                    self.ui.add_space(8.0);
+                }
             }
             Block::Paragraph {
                 inlines,
@@ -3163,33 +3858,49 @@ impl DrawView<'_> {
             } => {
                 let first_indent = first_indent_em * self.app.state.font_size;
                 self.paragraph(inlines, *align, first_indent, 1.0, false);
-                self.ui.add_space(PARAGRAPH_GAP);
+                if seams.below {
+                    self.close_seam();
+                } else {
+                    self.ui.add_space(PARAGRAPH_GAP);
+                }
             }
             Block::List {
                 ordered,
                 start,
                 items,
             } => {
-                self.ui.add_space(6.0);
+                if !seams.above {
+                    self.ui.add_space(6.0);
+                }
                 let font_size = self.app.state.font_size;
                 let line_height = self.app.state.line_height;
                 let typeface = self.app.state.typeface;
+                let lay_out = |marker: String| {
+                    let marker = egui::text::LayoutJob::single_section(
+                        marker,
+                        egui::text::TextFormat {
+                            font_id: theme::reading_font(typeface, font_size),
+                            color: theme::MUTED,
+                            line_height: Some(font_size * line_height),
+                            ..Default::default()
+                        },
+                    );
+                    self.ui.ctx().fonts_mut(|f| f.layout_job(marker))
+                };
                 let markers: Vec<_> = (0..if *ordered { items.len() } else { 0 })
-                    .map(|i| {
-                        let marker = egui::text::LayoutJob::single_section(
-                            format!("{}.", start.saturating_add(i as u64)),
-                            egui::text::TextFormat {
-                                font_id: theme::reading_font(typeface, font_size),
-                                color: theme::MUTED,
-                                line_height: Some(font_size * line_height),
-                                ..Default::default()
-                            },
-                        );
-                        self.ui.ctx().fonts_mut(|f| f.layout_job(marker))
-                    })
+                    .map(|i| lay_out(format!("{}.", start.saturating_add(i as u64))))
                     .collect();
-                let marker_width = marker_column_width(markers.iter().map(|m| m.size().x));
+                let mut marker_width = marker_column_width(markers.iter().map(|m| m.size().x));
+                if let Some(last) = seams.last_number.filter(|_| *ordered) {
+                    // The same in every piece: room for as many of any digit.
+                    let digits = last.to_string().len();
+                    let widest = ('0'..='9')
+                        .map(|digit| lay_out(digit.to_string().repeat(digits) + ".").size().x);
+                    marker_width = marker_column_width(widest);
+                }
                 for (i, item) in items.iter().enumerate() {
+                    // An item that began in the piece before has its marker there.
+                    let has_marker = i > 0 || !seams.inside_above;
                     let indent = self.indent;
                     let app = &mut *self.app;
                     let base = self.base;
@@ -3206,21 +3917,25 @@ impl DrawView<'_> {
                                 Sense::hover(),
                             );
                             let pos = Pos2::new(rect.right() - marker.size().x, rect.top());
-                            ui.painter().galley(pos, marker.clone(), theme::MUTED);
+                            if has_marker {
+                                ui.painter().galley(pos, marker.clone(), theme::MUTED);
+                            }
                         } else {
                             let line = font_size * line_height;
                             let (rect, _) = ui
                                 .allocate_exact_size(Vec2::new(MARKER_WIDTH, line), Sense::hover());
                             // Level with the middle of the small letters.
                             let middle = rect.top() + line * 0.5 + font_size * 0.05;
-                            ui.painter().rect_filled(
-                                Rect::from_center_size(
-                                    Pos2::new(rect.left() + 5.0, middle),
-                                    Vec2::splat(4.0),
-                                ),
-                                CornerRadius::ZERO,
-                                theme::MUTED,
-                            );
+                            if has_marker {
+                                ui.painter().rect_filled(
+                                    Rect::from_center_size(
+                                        Pos2::new(rect.left() + 5.0, middle),
+                                        Vec2::splat(4.0),
+                                    ),
+                                    CornerRadius::ZERO,
+                                    theme::MUTED,
+                                );
+                            }
                         }
                         ui.vertical(|ui| {
                             let mut view = DrawView {
@@ -3239,10 +3954,18 @@ impl DrawView<'_> {
                     });
                     self.actions.append(&mut item_actions);
                 }
-                self.ui.add_space(6.0);
+                if seams.inside_below {
+                    self.close_seam();
+                } else {
+                    // With nothing to add, this still keeps the space that
+                    // separates two items if it is at the end of a quote.
+                    self.ui.add_space(if seams.below { 0.0 } else { 6.0 });
+                }
             }
             Block::Quote(inner) => {
-                self.ui.add_space(8.0);
+                if !seams.above {
+                    self.ui.add_space(8.0);
+                }
                 let top = self.ui.cursor().min.y;
                 let indent = self.indent;
                 let app = &mut *self.app;
@@ -3270,8 +3993,12 @@ impl DrawView<'_> {
                     });
                 });
                 // Stop level with the text, not after the last paragraph's gap.
-                let gap = match inner.last() {
-                    Some(Block::Paragraph { .. }) => PARAGRAPH_GAP,
+                let last = inner.last().map(|block| match block {
+                    Block::Piece(piece) => &piece.block,
+                    block => block,
+                });
+                let gap = match last {
+                    Some(Block::Paragraph { .. }) if !seams.below => PARAGRAPH_GAP,
                     _ => 0.0,
                 };
                 let bottom = (row.response.rect.bottom() - gap).max(top);
@@ -3280,10 +4007,16 @@ impl DrawView<'_> {
                     .painter()
                     .vline(x, top..=bottom, Stroke::new(1.0, theme::LINE));
                 self.actions.append(&mut inner_actions);
-                self.ui.add_space(8.0);
+                if seams.below {
+                    self.close_seam();
+                } else {
+                    self.ui.add_space(8.0);
+                }
             }
             Block::Pre(text) => {
-                self.ui.add_space(8.0);
+                if !seams.above {
+                    self.ui.add_space(8.0);
+                }
                 self.ui.add_space(self.indent);
                 self.ui.label(
                     RichText::new(text)
@@ -3293,7 +4026,11 @@ impl DrawView<'_> {
                         ))
                         .color(theme::TEXT),
                 );
-                self.ui.add_space(8.0);
+                if seams.below {
+                    self.close_seam();
+                } else {
+                    self.ui.add_space(8.0);
+                }
             }
             Block::Image { src, alt } => {
                 self.ui.add_space(8.0);
@@ -3312,21 +4049,35 @@ impl DrawView<'_> {
                 self.ui.add_space(14.0);
             }
             Block::Table { rows, header_rows } => {
-                self.ui.add_space(8.0);
-                self.table(rows, *header_rows);
-                self.ui.add_space(8.0);
+                if !seams.above {
+                    self.ui.add_space(8.0);
+                }
+                self.table(rows, *header_rows, seams);
+                if seams.inside_below {
+                    self.close_seam();
+                } else if seams.below {
+                    self.close_seam();
+                    self.ui.add_space(TABLE_GAP.y);
+                } else {
+                    self.ui.add_space(8.0);
+                }
             }
-            Block::Anchor(id) => {
+            // While measuring, it is not where it will be drawn.
+            Block::Anchor(id) if self.ui.is_visible() => {
                 let top = self.ui.cursor().top();
                 self.tally.anchors.entry(id.clone()).or_insert(top);
             }
+            Block::Anchor(_) => {}
         }
     }
 
-    fn table(&mut self, rows: &[Vec<Vec<Block>>], header_rows: usize) {
+    fn table(&mut self, rows: &[Vec<Vec<Block>>], header_rows: usize, seams: &Seams) {
         let available = self.ui.available_width() - self.indent;
         let min = (self.app.state.font_size * 4.0).max(80.0);
-        let widths = column_widths(&column_weights(rows), available, min);
+        let widths = match &seams.columns {
+            Some(weights) => column_widths(weights, available, min),
+            None => column_widths(&column_weights(rows), available, min),
+        };
         self.tally.tables = self.tally.tables.wrapping_add(1);
         if table_width(&widths) <= available + 1.0 {
             self.table_rows(rows, header_rows, &widths);
@@ -3340,7 +4091,7 @@ impl DrawView<'_> {
         let tally = &mut *self.tally;
         let depth = self.depth;
         let mut actions = Vec::new();
-        ScrollArea::horizontal().id_salt(id).show(self.ui, |ui| {
+        let mut add_rows = |ui: &mut Ui| {
             let mut view = DrawView {
                 ui,
                 app,
@@ -3353,9 +4104,43 @@ impl DrawView<'_> {
             };
             view.table_rows(rows, header_rows, &widths);
             // Room for the scroll bar, which floats over the content.
-            view.ui.add_space(12.0);
+            if !seams.below {
+                view.ui.add_space(12.0);
+            }
             actions = view.actions;
+        };
+        if !self.ui.is_visible() {
+            // While measuring, only the height matters. A scroll area would
+            // leave its state behind for every such table in the chapter.
+            let mut child = self.ui.new_child(UiBuilder::new());
+            add_rows(&mut child);
+            let mut rect = self.ui.available_rect_before_wrap();
+            rect.max.y = child.min_rect().bottom();
+            self.ui.advance_cursor_after_rect(rect);
+            return;
+        }
+        let mut area = ScrollArea::horizontal().id_salt(id);
+        // The pieces of a table scroll sideways together.
+        let shared = seams.columns.as_ref().map(|columns| {
+            let id = Id::unique(("table_offset", Arc::as_ptr(columns).cast::<u8>() as usize));
+            let offset: f32 = self.ui.data(|data| data.get_temp(id)).unwrap_or_default();
+            (id, offset)
         });
+        if let Some((_, offset)) = shared {
+            area = area.horizontal_scroll_offset(offset);
+        }
+        if seams.below {
+            // Only the last has room for the bar.
+            area = area.scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
+        }
+        let output = area.show(self.ui, add_rows);
+        if let Some((id, offset)) = shared {
+            let scrolled = output.state.clamped_offset().x;
+            if scrolled != offset {
+                self.ui.data_mut(|data| data.insert_temp(id, scrolled));
+                self.ui.ctx().request_repaint();
+            }
+        }
         self.actions.append(&mut actions);
     }
 
@@ -3661,7 +4446,13 @@ impl DrawView<'_> {
         let label = shorten(if alt.is_empty() { src } else { alt }, 120);
         let label = format!("[image: {label}]");
         let ctx = self.ui.ctx().clone();
+        if self.tally.is_ahead && !self.app.textures.contains_key(key.as_ref()) {
+            self.tally.waiting = true;
+            return;
+        }
         let Some(size) = self.app.image_size(&ctx, &key, self.tally) else {
+            // It is remembered if the image cannot be shown at all.
+            self.tally.waiting |= !self.app.textures.contains_key(key.as_ref());
             self.ui.label(
                 RichText::new(label)
                     .font(theme::reading_font(
@@ -3798,7 +4589,7 @@ mod tests {
             fraction: 0.4,
             restore: None,
             anchor: None,
-            pending_offset: None,
+            page: None,
             history: Vec::new(),
             entry: None,
             toc: Arc::default(),
@@ -3894,6 +4685,7 @@ mod painter_tests {
                 },
             )]),
             blocks: HashMap::new(),
+            measure_limit: None,
             icon: None,
             settings_open: false,
         }
@@ -4451,7 +5243,7 @@ mod painter_tests {
             fraction: 0.0,
             restore: None,
             anchor: None,
-            pending_offset: None,
+            page: None,
             history: Vec::new(),
             entry: None,
             toc: Arc::default(),
@@ -5294,5 +6086,438 @@ mod painter_tests {
         assert!((start.y - pos.y).abs() < 1.0);
         let gap = end.y - (pos.y + galley.size().y);
         assert!((0.0..5.0).contains(&gap), "{gap}");
+    }
+
+    /// Show these blocks as the open book's only chapter, split and measured as
+    /// the real thing is, but with nothing measured ahead of time.
+    fn open_blocks(app: &mut ReaderApp, blocks: Vec<Block>) {
+        open_test_book(app, vec![]);
+        let mut anchors = Anchors::new();
+        let blocks = split_large(blocks, column_weights);
+        for (i, block) in blocks.iter().enumerate() {
+            find_anchors(block, i, &mut anchors);
+        }
+        let chapter = Chapter {
+            bytes: 0,
+            blocks: Arc::new(blocks),
+            anchors: Arc::new(anchors),
+            last_drawn: 0,
+        };
+        app.blocks.insert(0, chapter);
+        app.set_measure_limit(0);
+    }
+
+    fn reader_page(app: &ReaderApp) -> &PageLayout {
+        let Screen::Reader(reader) = &app.screen else {
+            panic!("expected the reader");
+        };
+        reader.page.as_ref().expect("the page has been drawn")
+    }
+
+    /// Draw the whole interface for one frame.
+    fn app_frame(
+        ctx: &Context,
+        app: &mut ReaderApp,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) -> Drawn {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 700.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.draw_frame(ui));
+        output.textures_delta.clear();
+        Drawn {
+            output,
+            actions: Vec::new(),
+            bounds: Rect::NOTHING,
+            anchors: HashMap::new(),
+        }
+    }
+
+    fn wheel(distance: f32) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(Pos2::new(400.0, 300.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -distance),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    /// Where the text starting with `P` is painted, from the top down.
+    fn places(drawn: &Drawn) -> Vec<(String, f32)> {
+        painted(drawn)
+            .into_iter()
+            .filter(|(_, galley)| galley.text().starts_with('P') && galley.text() != "PREVIOUS")
+            .filter(|(pos, _)| (0.0..700.0).contains(&pos.y))
+            .map(|(pos, galley)| (galley.text().to_owned(), pos.y))
+            .collect()
+    }
+
+    /// Paragraphs of all lengths, each starting with its number.
+    fn long_chapter(count: usize) -> Vec<Block> {
+        (0..count)
+            .map(|i| {
+                let words = "some words ".repeat(i * 7 % 60);
+                para(vec![text(&format!("P{i} {words}"))], HtmlAlign::Left)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_long_chapter_is_laid_out_only_where_it_is_seen() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        open_blocks(&mut app, long_chapter(50_000));
+        let first = app_frame(&ctx, &mut app, 1100.0, vec![]);
+        assert!(places(&first)[0].0.starts_with("P0 "));
+        assert!((1..80).contains(&app.layout_counts().0));
+
+        app.set_measure_limit(100);
+        for events in [vec![], wheel(500.0), wheel(-200.0), vec![], wheel(90_000.0)] {
+            app_frame(&ctx, &mut app, 1100.0, events);
+            let (laid_out, left) = app.layout_counts();
+            assert!((100..250).contains(&laid_out), "{laid_out}");
+            assert!(left > 40_000);
+        }
+    }
+
+    #[test]
+    fn the_view_stays_still_while_the_chapter_is_measured() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        for fraction in [0.0, 0.31, 0.5004, 1.0] {
+            open_blocks(&mut app, long_chapter(2_000));
+            app.scroll_to_fraction(fraction);
+            let start = places(&app_frame(&ctx, &mut app, 1100.0, vec![]));
+            assert!(start.len() > 1);
+            let estimate = reader_page(&app).total();
+            app.set_measure_limit(150);
+            let mut frames = 0;
+            while app.layout_counts().1 > 0 {
+                let now = places(&app_frame(&ctx, &mut app, 1100.0, vec![]));
+                assert_eq!(now, start, "{fraction}");
+                frames += 1;
+            }
+            assert!((10..20).contains(&frames), "{frames}");
+            // It was worth checking: the heights did change.
+            assert!((reader_page(&app).total() - estimate).abs() > 1000.0);
+            let mut drawn = app_frame(&ctx, &mut app, 1100.0, vec![]);
+            for _ in 0..30 {
+                drawn = app_frame(&ctx, &mut app, 1100.0, vec![]);
+            }
+            assert_eq!(places(&drawn), start);
+            // Nothing is left to do, so the app rests.
+            for viewport in drawn.output.viewport_output.values() {
+                assert!(!viewport.repaint_delay.is_zero());
+            }
+        }
+    }
+
+    #[test]
+    fn scrolling_up_into_unmeasured_blocks_is_smooth() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        open_blocks(&mut app, long_chapter(3_000));
+        app.scroll_to_fraction(0.7);
+        let mut before = places(&app_frame(&ctx, &mut app, 1100.0, vec![]));
+        let mut travelled = 0.0;
+        for _ in 0..40 {
+            let offset = reader_page(&app).scroll - reader_page(&app).offset;
+            let after = places(&app_frame(&ctx, &mut app, 1100.0, wheel(-120.0)));
+            let shared = before
+                .iter()
+                .find_map(|(name, y)| Some(after.iter().find(|(n, _)| n == name)?.1 - y));
+            let moved = shared.expect("some of the text is still in view");
+            assert!((moved + offset).abs() <= 1.0, "{moved} for {offset}");
+            travelled += moved;
+            before = after;
+        }
+        assert!(travelled > 1000.0);
+    }
+
+    #[test]
+    fn a_link_far_into_a_long_chapter_lands_at_once() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let mut blocks = long_chapter(50_000);
+        blocks.insert(45_000, Block::Anchor("far".into()));
+        let inner = vec![
+            para(vec![text(&"Before ".repeat(400))], HtmlAlign::Left),
+            Block::Anchor("inside".into()),
+            para(vec![text("Pinside")], HtmlAlign::Left),
+        ];
+        blocks.insert(30_000, Block::Quote(inner));
+        open_blocks(&mut app, blocks);
+        app_frame(&ctx, &mut app, 1100.0, vec![]);
+        for (id, wanted) in [("far", "P45000 "), ("inside", "Pinside")] {
+            // The link is to a chapter this test book does not list.
+            app.go_to(0, Some(id.to_owned()));
+            let mut top = Vec::new();
+            for _ in 0..2 {
+                top = places(&app_frame(&ctx, &mut app, 1100.0, vec![]));
+                assert!(app.layout_counts().0 < 80);
+            }
+            let found = top.iter().find(|(name, _)| name.starts_with(wanted));
+            let (_, y) = found.unwrap_or_else(|| panic!("{wanted} is not in view: {top:?}"));
+            assert!((y - BAR_HEIGHT - ANCHOR_MARGIN).abs() <= 1.0, "{id}: {y}");
+        }
+    }
+
+    #[test]
+    fn a_measured_block_is_as_tall_as_when_it_is_drawn() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let blocks = mixed_chapter();
+        for width in [1100.0, 420.0] {
+            open_blocks(&mut app, blocks.clone());
+            app.set_measure_limit(usize::MAX);
+            app_frame(&ctx, &mut app, width, vec![]);
+            assert_eq!(app.layout_counts().1, 0);
+            let measured = reader_page(&app).heights.clone();
+            assert!(measured.iter().all(|height| height.is_sign_positive()));
+            for _ in 0..200 {
+                app_frame(&ctx, &mut app, width, wheel(300.0));
+            }
+            let page = reader_page(&app);
+            assert_eq!(page.offset, page.max_offset);
+            assert_eq!(page.progress, 1.0);
+            assert_eq!(page.heights, measured);
+        }
+    }
+
+    /// Everything painted for blocks laid out in one go: text, and the ends of
+    /// vertical lines.
+    fn painted_whole(blocks: &[Block]) -> (Vec<(String, Pos2)>, Vec<[Pos2; 2]>) {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 2.5e5))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            draw_blocks(ui, &mut app, "", 0, blocks, &mut DrawTally::default());
+        });
+        output.textures_delta.clear();
+        let drawn = Drawn {
+            output,
+            actions: Vec::new(),
+            bounds: Rect::NOTHING,
+            anchors: HashMap::new(),
+        };
+        let texts = painted(&drawn).into_iter();
+        let texts = texts.map(|(pos, galley)| (galley.text().to_owned(), pos));
+        let lines = painted_lines(&drawn).into_iter().map(|(ends, _)| ends);
+        let lines = lines.filter(|[start, end]| start.x == end.x);
+        (texts.collect(), lines.collect())
+    }
+
+    #[test]
+    fn pieces_look_like_the_whole_block() {
+        let words = |i: usize| format!("Entry {i} {}", "and more words ".repeat(i % 9));
+        let paras = |count: usize| -> Vec<Block> {
+            let one = |i| para(vec![text(&words(i))], HtmlAlign::Left);
+            (0..count).map(one).collect()
+        };
+        let list = |ordered, count: usize| Block::List {
+            ordered,
+            start: 1,
+            items: paras(count).into_iter().map(|b| vec![b]).collect(),
+        };
+        let rows = |count: usize, columns: usize| Block::Table {
+            rows: (0..count)
+                .map(|i| vec![vec![para(vec![text(&words(i))], HtmlAlign::Left)]; columns])
+                .collect(),
+            header_rows: 1,
+        };
+        let after = para(vec![text("after")], HtmlAlign::Left);
+        for (name, block) in [
+            ("quote", Block::Quote(paras(250))),
+            ("bullets", list(false, 250)),
+            ("numbers", list(true, 250)),
+            ("table", rows(120, 2)),
+            ("wide table", rows(25, 12)),
+            (
+                "list in a quote",
+                Block::Quote(vec![
+                    paras(1).remove(0),
+                    list(false, 250),
+                    paras(1).remove(0),
+                ]),
+            ),
+            (
+                "quote in a list",
+                Block::List {
+                    ordered: false,
+                    start: 1,
+                    items: vec![paras(2), vec![Block::Quote(paras(250))], paras(2)],
+                },
+            ),
+            ("cell", table(vec![vec![paras(250)], vec![paras(2)]])),
+            (
+                "lines",
+                Block::Pre(
+                    (0..3_400)
+                        .map(|i| format!("a line of code {i}\n"))
+                        .collect(),
+                ),
+            ),
+        ] {
+            let pieces = split_large(vec![block.clone(), after.clone()], column_weights);
+            assert!(pieces.len() > 2, "{name}");
+            let (whole, whole_bars) = painted_whole(&[block, after.clone()]);
+            let (split, split_bars) = painted_whole(&pieces);
+            if name == "lines" {
+                assert_eq!(whole.last(), split.last());
+                continue;
+            }
+            assert_eq!(whole.len(), split.len(), "{name}");
+            for (a, b) in whole.iter().zip(&split) {
+                assert_eq!(a.0, b.0, "{name}");
+                assert_eq!(a.1.y, b.1.y, "{name}: {}", a.0);
+                // The room for the numbers is for any with as many digits.
+                let slack = if name == "numbers" { 6.0 } else { 0.0 };
+                assert!((a.1.x - b.1.x).abs() <= slack, "{name}: {a:?} {b:?}");
+            }
+            // The bar beside a quote has no gaps and ends at the same place.
+            let length = |bars: &[[Pos2; 2]]| bars.iter().map(|b| b[1].y - b[0].y).sum::<f32>();
+            assert_eq!(length(&whole_bars), length(&split_bars), "{name}");
+            assert_eq!(
+                whole_bars.last().map(|bar| bar[1]),
+                split_bars.last().map(|bar| bar[1]),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn enormous_blocks_are_laid_out_in_part() {
+        let one = |i: usize| para(vec![text(&format!("P{i}"))], HtmlAlign::Left);
+        let many = |count: usize| (0..count).map(one).collect::<Vec<_>>();
+        let cells = |count: usize| many(count).into_iter().map(|b| vec![b]).collect::<Vec<_>>();
+        let list = |items| Block::List {
+            ordered: true,
+            start: 1,
+            items,
+        };
+        let mut nested = Block::Quote(many(30_000));
+        for _ in 0..12 {
+            nested = list(vec![vec![nested]]);
+        }
+        let fragments = (0..60_000).map(|i| match i % 3 {
+            0 => Inline::Break,
+            1 => link(&format!("P{i} "), "x"),
+            _ => text("b "),
+        });
+        for (name, block) in [
+            ("list", list(cells(30_000))),
+            ("quote", Block::Quote(many(30_000))),
+            (
+                "table",
+                table(cells(30_000).into_iter().map(|c| vec![c]).collect()),
+            ),
+            ("one row", table(vec![cells(30_000)])),
+            ("one cell", table(vec![vec![many(30_000)]])),
+            ("nested", nested),
+            ("fragments", para(fragments.collect(), HtmlAlign::Justify)),
+            (
+                "text",
+                para(vec![text(&"Plain ".repeat(300_000))], HtmlAlign::Left),
+            ),
+            (
+                "unbroken",
+                para(vec![text(&"P".repeat(500_000))], HtmlAlign::Left),
+            ),
+            ("preformatted", Block::Pre("P line\n".repeat(100_000))),
+            (
+                "nothing",
+                Block::Quote(vec![para(vec![], HtmlAlign::Left); 100_000]),
+            ),
+        ] {
+            let ctx = context();
+            let mut app = app(&ctx);
+            open_blocks(&mut app, vec![block]);
+            for events in [vec![], wheel(400.0), wheel(9_000.0), vec![]] {
+                let drawn = app_frame(&ctx, &mut app, 1100.0, events);
+                let is_seen = painted(&drawn).iter().any(|(pos, galley)| {
+                    let text = galley.text();
+                    let area = Rect::from_min_size(*pos, galley.size());
+                    text.contains('P') && text != "PREVIOUS" && area.y_range().contains(300.0)
+                        || text.starts_with('P') && (100.0..600.0).contains(&pos.y)
+                });
+                assert!(is_seen || name == "nothing", "{name}");
+                let (laid_out, _) = app.layout_counts();
+                assert!(laid_out < 3_000, "{name}: {laid_out}");
+                let glyphs: usize = painted(&drawn)
+                    .iter()
+                    .map(|(_, galley)| galley.text().len())
+                    .sum();
+                assert!(glyphs < 120_000, "{name}: {glyphs}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_out_of_view_reads_no_picture() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        let mut blocks = long_chapter(400);
+        blocks.push(picture_block("late.png"));
+        open_blocks(&mut app, blocks);
+        app.set_measure_limit(200);
+        for _ in 0..5 {
+            app_frame(&ctx, &mut app, 1100.0, wheel(50.0));
+        }
+        // Not even once everything else has been measured.
+        assert_eq!(app.layout_counts().1, 0);
+        assert!(!app.textures.contains_key("late.png"));
+        app.scroll_to_fraction(1.0);
+        app_frame(&ctx, &mut app, 1100.0, vec![]);
+        assert!(app.textures.contains_key("late.png"));
+    }
+
+    #[test]
+    fn the_place_survives_a_change_of_size() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        open_blocks(&mut app, long_chapter(2_000));
+        app.scroll_to_fraction(900.0 / 2_000.0);
+        app.set_measure_limit(40);
+        for size in [17.0, 30.0, 12.0, 17.0] {
+            for width in [1100.0, 700.0, 380.0, 1100.0] {
+                app.state.font_size = size;
+                for _ in 0..3 {
+                    let drawn = app_frame(&ctx, &mut app, width, vec![]);
+                    let (name, y) = places(&drawn).remove(0);
+                    assert!(name.starts_with("P900 "), "{name} at {width}, {size}");
+                    assert!((y - BAR_HEIGHT).abs() <= 1.0, "{y} at {width}, {size}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_chapters_make_room_for_each_other() {
+        let ctx = context();
+        let mut app = app(&ctx);
+        open_test_book(&mut app, vec![]);
+        let add = |app: &mut ReaderApp, index: usize, last_drawn| {
+            let mut chapter = Chapter::parse("<p>x</p>");
+            chapter.bytes = MAX_CHAPTER_BYTES / 2;
+            chapter.last_drawn = last_drawn;
+            app.blocks.insert(index, chapter);
+        };
+        for (index, last_drawn) in [(1, 5), (2, 3), (3, 4)] {
+            add(&mut app, index, last_drawn);
+        }
+        app.chapter(4, 6);
+        let mut kept: Vec<_> = app.blocks.keys().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [1, 3, 4]);
     }
 }

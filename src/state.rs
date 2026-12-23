@@ -34,7 +34,9 @@ pub struct Recent {
 pub struct Position {
     #[serde(default, deserialize_with = "lenient")]
     pub chapter: usize,
-    /// Vertical scroll fraction within the chapter, 0.0 to 1.0.
+    /// Place in the chapter, 0.0 to 1.0: how many of its blocks are above the
+    /// top of the view, over how many there are. Up to version 0.1.1 it was the
+    /// share of the chapter's height, which is near enough to read as this.
     #[serde(
         default,
         deserialize_with = "read_fraction",
